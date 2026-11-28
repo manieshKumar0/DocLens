@@ -25,9 +25,115 @@ data class DocumentQuad(
     val confidence: Float = 0.0f
 ) {
     fun asList(): List<Offset> = listOf(topLeft, topRight, bottomRight, bottomLeft)
+
+    fun isFullFrame(tolerance: Float = 1e-4f): Boolean =
+        abs(topLeft.x - 0f) <= tolerance && abs(topLeft.y - 0f) <= tolerance &&
+            abs(topRight.x - 1f) <= tolerance && abs(topRight.y - 0f) <= tolerance &&
+            abs(bottomRight.x - 1f) <= tolerance && abs(bottomRight.y - 1f) <= tolerance &&
+            abs(bottomLeft.x - 0f) <= tolerance && abs(bottomLeft.y - 1f) <= tolerance
+
+    companion object {
+        val FULL_FRAME = DocumentQuad(
+            topLeft = Offset(0f, 0f),
+            topRight = Offset(1f, 0f),
+            bottomRight = Offset(1f, 1f),
+            bottomLeft = Offset(0f, 1f),
+            confidence = 1f
+        )
+    }
+}
+
+data class FittedImageRect(
+    val containerWidth: Float,
+    val containerHeight: Float,
+    val imageWidth: Float,
+    val imageHeight: Float,
+    val fittedWidth: Float,
+    val fittedHeight: Float,
+    val offsetX: Float,
+    val offsetY: Float,
+    val scale: Float
+) {
+    fun normalizedToCanvas(norm: Offset): Offset = Offset(
+        x = offsetX + norm.x.coerceIn(0f, 1f) * fittedWidth,
+        y = offsetY + norm.y.coerceIn(0f, 1f) * fittedHeight
+    )
+
+    fun canvasToNormalized(canvasPoint: Offset): Offset {
+        val safeW = fittedWidth.coerceAtLeast(1f)
+        val safeH = fittedHeight.coerceAtLeast(1f)
+        return Offset(
+            x = ((canvasPoint.x - offsetX) / safeW).coerceIn(0f, 1f),
+            y = ((canvasPoint.y - offsetY) / safeH).coerceIn(0f, 1f)
+        )
+    }
+
+    fun quadToCanvasPoints(quad: DocumentQuad): List<Offset> =
+        quad.asList().map(::normalizedToCanvas)
 }
 
 object ImageProcessingEngine {
+
+    fun computeFittedImageRect(
+        containerWidth: Float,
+        containerHeight: Float,
+        imageWidth: Float,
+        imageHeight: Float
+    ): FittedImageRect {
+        val safeContainerW = containerWidth.coerceAtLeast(1f)
+        val safeContainerH = containerHeight.coerceAtLeast(1f)
+        val safeImageW = imageWidth.coerceAtLeast(1f)
+        val safeImageH = imageHeight.coerceAtLeast(1f)
+        val scale = min(safeContainerW / safeImageW, safeContainerH / safeImageH)
+        val fittedW = (safeImageW * scale).coerceAtLeast(1f)
+        val fittedH = (safeImageH * scale).coerceAtLeast(1f)
+        val offsetX = (safeContainerW - fittedW) / 2f
+        val offsetY = (safeContainerH - fittedH) / 2f
+        return FittedImageRect(
+            containerWidth = safeContainerW,
+            containerHeight = safeContainerH,
+            imageWidth = safeImageW,
+            imageHeight = safeImageH,
+            fittedWidth = fittedW,
+            fittedHeight = fittedH,
+            offsetX = offsetX,
+            offsetY = offsetY,
+            scale = scale
+        )
+    }
+
+    fun updateQuadCorner(
+        quad: DocumentQuad,
+        cornerIndex: Int,
+        normalizedTarget: Offset,
+        minSpan: Float = 0.08f
+    ): DocumentQuad {
+        val tx = normalizedTarget.x.coerceIn(0f, 1f)
+        val ty = normalizedTarget.y.coerceIn(0f, 1f)
+        return when (cornerIndex) {
+            0 -> {
+                val maxX = (min(quad.topRight.x, quad.bottomRight.x) - minSpan).coerceAtLeast(0f)
+                val maxY = (min(quad.bottomLeft.y, quad.bottomRight.y) - minSpan).coerceAtLeast(0f)
+                quad.copy(topLeft = Offset(tx.coerceIn(0f, maxX), ty.coerceIn(0f, maxY)))
+            }
+            1 -> {
+                val minX = (max(quad.topLeft.x, quad.bottomLeft.x) + minSpan).coerceAtMost(1f)
+                val maxY = (min(quad.bottomLeft.y, quad.bottomRight.y) - minSpan).coerceAtLeast(0f)
+                quad.copy(topRight = Offset(tx.coerceIn(minX, 1f), ty.coerceIn(0f, maxY)))
+            }
+            2 -> {
+                val minX = (max(quad.topLeft.x, quad.bottomLeft.x) + minSpan).coerceAtMost(1f)
+                val minY = (max(quad.topLeft.y, quad.topRight.y) + minSpan).coerceAtMost(1f)
+                quad.copy(bottomRight = Offset(tx.coerceIn(minX, 1f), ty.coerceIn(minY, 1f)))
+            }
+            3 -> {
+                val maxX = (min(quad.topRight.x, quad.bottomRight.x) - minSpan).coerceAtLeast(0f)
+                val minY = (max(quad.topLeft.y, quad.topRight.y) + minSpan).coerceAtMost(1f)
+                quad.copy(bottomLeft = Offset(tx.coerceIn(0f, maxX), ty.coerceIn(minY, 1f)))
+            }
+            else -> quad
+        }
+    }
 
     /**
      * Fast automatic document edge & corner detector using luminance gradients on a downscaled

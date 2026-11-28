@@ -58,6 +58,7 @@ import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -75,6 +76,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -600,8 +602,32 @@ private fun BatchReviewStudio(
     val safeIdx = selectedIdx.coerceIn(0, (queue.size - 1).coerceAtLeast(0))
     val currentPage = queue[safeIdx]
     var isCropEditMode by remember { mutableStateOf(false) }
-    var editableQuad by remember(currentPage.id) { mutableStateOf(currentPage.quad) }
+    var editableQuad by remember(currentPage.id, currentPage.quad) { mutableStateOf(currentPage.quad) }
     var previewSize by remember { mutableStateOf(IntSize(1, 1)) }
+    val originalImageSize = remember(currentPage.originalPath) {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(currentPage.originalPath, opts)
+        if (opts.outWidth > 0 && opts.outHeight > 0) {
+            IntSize(opts.outWidth, opts.outHeight)
+        } else {
+            IntSize(1, 1)
+        }
+    }
+    val fittedRect = remember(previewSize, originalImageSize) {
+        ImageProcessingEngine.computeFittedImageRect(
+            containerWidth = previewSize.width.toFloat(),
+            containerHeight = previewSize.height.toFloat(),
+            imageWidth = originalImageSize.width.toFloat(),
+            imageHeight = originalImageSize.height.toFloat()
+        )
+    }
+
+    val commitPendingCropIfEditing = {
+        if (isCropEditMode) {
+            onUpdateQuad(currentPage.id, editableQuad)
+            isCropEditMode = false
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -615,8 +641,16 @@ private fun BatchReviewStudio(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onBackToCamera) {
+            Row(
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = {
+                        commitPendingCropIfEditing()
+                        onBackToCamera()
+                    }
+                ) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Add more pages")
                 }
                 Column {
@@ -628,14 +662,20 @@ private fun BatchReviewStudio(
                     )
                 }
             }
-            Button(
-                onClick = onSaveBatch,
+            FilledIconButton(
+                onClick = {
+                    commitPendingCropIfEditing()
+                    onSaveBatch()
+                },
                 enabled = !isSaving,
-                modifier = Modifier.testTag("save_batch_button")
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("save_batch_button")
             ) {
-                Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("OCR & Save")
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = "OCR and Save"
+                )
             }
         }
 
@@ -672,61 +712,54 @@ private fun BatchReviewStudio(
             )
 
             if (isCropEditMode) {
+                val currentFittedRect by rememberUpdatedState(fittedRect)
+                val currentQuad by rememberUpdatedState(editableQuad)
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
                         .pointerInput(currentPage.id) {
                             var activeCorner = -1
+                            var grabOffset = Offset.Zero
                             detectDragGestures(
                                 onDragStart = { pos ->
-                                    val w = previewSize.width.toFloat().coerceAtLeast(1f)
-                                    val h = previewSize.height.toFloat().coerceAtLeast(1f)
-                                    val corners = editableQuad.asList().map { Offset(it.x * w, it.y * h) }
-                                    activeCorner = corners.indices.minByOrNull { idx ->
+                                    val corners = currentFittedRect.quadToCanvasPoints(currentQuad)
+                                    val nearestIdx = corners.indices.minByOrNull { idx ->
                                         hypot((corners[idx].x - pos.x).toDouble(), (corners[idx].y - pos.y).toDouble())
                                     } ?: -1
+                                    activeCorner = nearestIdx
+                                    grabOffset = if (nearestIdx >= 0) corners[nearestIdx] - pos else Offset.Zero
                                 },
-                                onDrag = { change, drag ->
+                                onDragEnd = {
+                                    activeCorner = -1
+                                    grabOffset = Offset.Zero
+                                },
+                                onDragCancel = {
+                                    activeCorner = -1
+                                    grabOffset = Offset.Zero
+                                },
+                                onDrag = { change, _ ->
                                     change.consume()
-                                    val w = previewSize.width.toFloat().coerceAtLeast(1f)
-                                    val h = previewSize.height.toFloat().coerceAtLeast(1f)
-                                    val dx = drag.x / w
-                                    val dy = drag.y / h
-                                    editableQuad = when (activeCorner) {
-                                        0 -> editableQuad.copy(
-                                            topLeft = Offset(
-                                                (editableQuad.topLeft.x + dx).coerceIn(0.02f, 0.85f),
-                                                (editableQuad.topLeft.y + dy).coerceIn(0.02f, 0.85f)
-                                            )
-                                        )
-                                        1 -> editableQuad.copy(
-                                            topRight = Offset(
-                                                (editableQuad.topRight.x + dx).coerceIn(0.15f, 0.98f),
-                                                (editableQuad.topRight.y + dy).coerceIn(0.02f, 0.85f)
-                                            )
-                                        )
-                                        2 -> editableQuad.copy(
-                                            bottomRight = Offset(
-                                                (editableQuad.bottomRight.x + dx).coerceIn(0.15f, 0.98f),
-                                                (editableQuad.bottomRight.y + dy).coerceIn(0.15f, 0.98f)
-                                            )
-                                        )
-                                        3 -> editableQuad.copy(
-                                            bottomLeft = Offset(
-                                                (editableQuad.bottomLeft.x + dx).coerceIn(0.02f, 0.85f),
-                                                (editableQuad.bottomLeft.y + dy).coerceIn(0.15f, 0.98f)
-                                            )
-                                        )
-                                        else -> editableQuad
-                                    }
+                                    if (activeCorner < 0) return@detectDragGestures
+                                    val normalizedTarget = currentFittedRect.canvasToNormalized(change.position + grabOffset)
+                                    editableQuad = ImageProcessingEngine.updateQuadCorner(
+                                        quad = currentQuad,
+                                        cornerIndex = activeCorner,
+                                        normalizedTarget = normalizedTarget
+                                    )
                                 }
                             )
                         }
                 ) {
-                    val tl = Offset(editableQuad.topLeft.x * size.width, editableQuad.topLeft.y * size.height)
-                    val tr = Offset(editableQuad.topRight.x * size.width, editableQuad.topRight.y * size.height)
-                    val br = Offset(editableQuad.bottomRight.x * size.width, editableQuad.bottomRight.y * size.height)
-                    val bl = Offset(editableQuad.bottomLeft.x * size.width, editableQuad.bottomLeft.y * size.height)
+                    val rect = ImageProcessingEngine.computeFittedImageRect(
+                        containerWidth = size.width,
+                        containerHeight = size.height,
+                        imageWidth = originalImageSize.width.toFloat(),
+                        imageHeight = originalImageSize.height.toFloat()
+                    )
+                    val tl = rect.normalizedToCanvas(editableQuad.topLeft)
+                    val tr = rect.normalizedToCanvas(editableQuad.topRight)
+                    val br = rect.normalizedToCanvas(editableQuad.bottomRight)
+                    val bl = rect.normalizedToCanvas(editableQuad.bottomLeft)
                     val path = Path().apply {
                         moveTo(tl.x, tl.y)
                         lineTo(tr.x, tr.y)
@@ -754,16 +787,29 @@ private fun BatchReviewStudio(
                 onClick = {
                     if (isCropEditMode) {
                         onUpdateQuad(currentPage.id, editableQuad)
+                        isCropEditMode = false
+                    } else {
+                        editableQuad = currentPage.quad
+                        isCropEditMode = true
                     }
-                    isCropEditMode = !isCropEditMode
                 },
                 label = { Text(if (isCropEditMode) "Apply Perspective Crop" else "Adjust Corners") },
                 leadingIcon = { Icon(Icons.Rounded.Crop, contentDescription = null, modifier = Modifier.size(16.dp)) }
             )
-            IconButton(onClick = { onRotatePage(currentPage.id) }) {
+            IconButton(
+                onClick = {
+                    commitPendingCropIfEditing()
+                    onRotatePage(currentPage.id)
+                }
+            ) {
                 Icon(Icons.AutoMirrored.Rounded.RotateRight, contentDescription = "Rotate page")
             }
-            IconButton(onClick = { onRemovePage(currentPage.id) }) {
+            IconButton(
+                onClick = {
+                    isCropEditMode = false
+                    onRemovePage(currentPage.id)
+                }
+            ) {
                 Icon(Icons.Rounded.Close, contentDescription = "Remove page", tint = MaterialTheme.colorScheme.error)
             }
         }
@@ -780,7 +826,10 @@ private fun BatchReviewStudio(
             ScanFilter.entries.forEach { filter ->
                 FilterChip(
                     selected = currentPage.filter == filter,
-                    onClick = { onSelectFilter(currentPage.id, filter) },
+                    onClick = {
+                        commitPendingCropIfEditing()
+                        onSelectFilter(currentPage.id, filter)
+                    },
                     label = { Text(filter.label) }
                 )
             }
@@ -803,7 +852,12 @@ private fun BatchReviewStudio(
                             color = if (idx == safeIdx) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
                             shape = RoundedCornerShape(10.dp)
                         )
-                        .clickable { selectedIdx = idx },
+                        .clickable {
+                            if (idx != safeIdx) {
+                                commitPendingCropIfEditing()
+                                selectedIdx = idx
+                            }
+                        },
                     color = MaterialTheme.colorScheme.surface
                 ) {
                     Box {

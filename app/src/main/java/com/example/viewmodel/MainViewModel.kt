@@ -28,6 +28,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -119,6 +121,8 @@ class MainViewModel(
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
+    private val draftReprocessMutex = Mutex()
+
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
     }
@@ -148,8 +152,12 @@ class MainViewModel(
     fun addCapturedFileToBatch(file: File) {
         viewModelScope.launch {
             try {
-                val filter = userPreferences.value.defaultFilter
-                val draft = repository.createDraftPageFromFile(file, filter)
+                val prefs = userPreferences.value
+                val draft = repository.createDraftPageFromFile(
+                    sourceFile = file,
+                    defaultFilter = prefs.defaultFilter,
+                    autoEdgeDetection = prefs.autoEdgeDetection
+                )
                 _batchQueue.update { it + draft }
             } catch (e: CancellationException) {
                 throw e
@@ -163,7 +171,7 @@ class MainViewModel(
         viewModelScope.launch {
             _batchProgress.value = BatchProgress(true, 0, uris.size, "Detecting document edges...")
             try {
-                val filter = userPreferences.value.defaultFilter
+                val prefs = userPreferences.value
                 uris.forEachIndexed { idx, uri ->
                     _batchProgress.value = BatchProgress(true, idx + 1, uris.size, "Preparing page ${idx + 1}...")
                     val temp = File(context.cacheDir, "batch_pick_${System.currentTimeMillis()}_$idx.jpg")
@@ -173,7 +181,11 @@ class MainViewModel(
                         }
                     }
                     if (temp.exists() && temp.length() > 0) {
-                        val draft = repository.createDraftPageFromFile(temp, filter)
+                        val draft = repository.createDraftPageFromFile(
+                            sourceFile = temp,
+                            defaultFilter = prefs.defaultFilter,
+                            autoEdgeDetection = prefs.autoEdgeDetection
+                        )
                         _batchQueue.update { it + draft }
                     }
                     temp.delete()
@@ -189,27 +201,45 @@ class MainViewModel(
     }
 
     fun updateDraftQuad(pageId: String, newQuad: DocumentQuad) {
-        viewModelScope.launch {
-            val current = _batchQueue.value.find { it.id == pageId } ?: return@launch
-            val updated = repository.reprocessDraftPage(current.copy(quad = newQuad), applyPerspectiveWarp = true)
-            _batchQueue.update { list -> list.map { if (it.id == pageId) updated else it } }
+        _batchQueue.update { list ->
+            list.map { if (it.id == pageId) it.withManualQuad(newQuad) else it }
         }
+        reprocessDraftPreview(pageId)
     }
 
     fun updateDraftFilter(pageId: String, filter: ScanFilter) {
-        viewModelScope.launch {
-            val current = _batchQueue.value.find { it.id == pageId } ?: return@launch
-            val updated = repository.reprocessDraftPage(current.copy(filter = filter), applyPerspectiveWarp = false)
-            _batchQueue.update { list -> list.map { if (it.id == pageId) updated else it } }
+        _batchQueue.update { list ->
+            list.map { if (it.id == pageId) it.withFilter(filter) else it }
         }
+        reprocessDraftPreview(pageId)
     }
 
     fun rotateDraftPage(pageId: String) {
+        _batchQueue.update { list ->
+            list.map { if (it.id == pageId) it.withRotationDelta(90) else it }
+        }
+        reprocessDraftPreview(pageId)
+    }
+
+    private fun reprocessDraftPreview(pageId: String) {
         viewModelScope.launch {
-            val current = _batchQueue.value.find { it.id == pageId } ?: return@launch
-            val nextRot = (current.rotationDegrees + 90) % 360
-            val updated = repository.reprocessDraftPage(current.copy(rotationDegrees = nextRot), applyPerspectiveWarp = false)
-            _batchQueue.update { list -> list.map { if (it.id == pageId) updated else it } }
+            draftReprocessMutex.withLock {
+                val latest = _batchQueue.value.find { it.id == pageId } ?: return@withLock
+                val applyWarp = latest.shouldApplyPerspectiveWarp(userPreferences.value.autoEdgeDetection)
+                val updated = repository.reprocessDraftPage(
+                    draft = latest,
+                    applyPerspectiveWarp = applyWarp
+                )
+                _batchQueue.update { list ->
+                    list.map { current ->
+                        if (current.id == pageId) {
+                            current.copy(previewPath = updated.previewPath)
+                        } else {
+                            current
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -222,16 +252,19 @@ class MainViewModel(
     }
 
     fun saveBatchQueue(title: String, folderTag: String, onSaved: (String) -> Unit) {
-        val queue = _batchQueue.value
-        if (queue.isEmpty()) return
+        if (_batchQueue.value.isEmpty()) return
         viewModelScope.launch {
+            val (queue, autoEdgeEnabled) = draftReprocessMutex.withLock {
+                _batchQueue.value to userPreferences.value.autoEdgeDetection
+            }
+            if (queue.isEmpty()) return@launch
             _batchProgress.value = BatchProgress(true, 0, queue.size, "Warping edges & running offline OCR...")
             try {
                 val saved = repository.saveBatchScanDocument(
                     title = title,
                     folderTag = folderTag,
                     drafts = queue,
-                    applyWarp = userPreferences.value.autoEdgeDetection,
+                    autoEdgeDetection = autoEdgeEnabled,
                     onProgress = { current, total ->
                         _batchProgress.value = BatchProgress(true, current, total, "OCR scanning page $current of $total...")
                     }

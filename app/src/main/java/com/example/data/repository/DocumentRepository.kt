@@ -26,15 +26,44 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
 
+enum class DraftCropSource {
+    FULL_FRAME,
+    AUTO_DETECTED,
+    MANUAL
+}
+
 data class BatchDraftPage(
     val id: String = UUID.randomUUID().toString(),
     val originalPath: String,
     val previewPath: String,
-    val quad: DocumentQuad = DocumentQuad(),
+    val quad: DocumentQuad = DocumentQuad.FULL_FRAME,
+    val cropSource: DraftCropSource = DraftCropSource.FULL_FRAME,
     val filter: ScanFilter = ScanFilter.MAGIC_COLOR,
     val rotationDegrees: Int = 0,
     val extractedText: String = ""
-)
+) {
+    fun shouldApplyPerspectiveWarp(autoEdgeDetectionEnabled: Boolean): Boolean {
+        if (quad.isFullFrame()) return false
+        return when (cropSource) {
+            DraftCropSource.MANUAL -> true
+            DraftCropSource.AUTO_DETECTED -> autoEdgeDetectionEnabled
+            DraftCropSource.FULL_FRAME -> false
+        }
+    }
+
+    fun withManualQuad(newQuad: DocumentQuad): BatchDraftPage = copy(
+        quad = newQuad,
+        cropSource = DraftCropSource.MANUAL
+    )
+
+    fun withFilter(newFilter: ScanFilter): BatchDraftPage = copy(
+        filter = newFilter
+    )
+
+    fun withRotationDelta(deltaDegrees: Int = 90): BatchDraftPage = copy(
+        rotationDegrees = ((rotationDegrees + deltaDegrees) % 360 + 360) % 360
+    )
+}
 
 enum class ExportFormat(
     val label: String,
@@ -71,28 +100,53 @@ class DocumentRepository(
         dao.getAllDocuments()
     }
 
-    suspend fun createDraftPageFromFile(sourceFile: File, defaultFilter: ScanFilter): BatchDraftPage =
+    suspend fun createDraftPageFromFile(
+        sourceFile: File,
+        defaultFilter: ScanFilter,
+        autoEdgeDetection: Boolean = true
+    ): BatchDraftPage =
         withContext(Dispatchers.IO) {
             val pageId = UUID.randomUUID().toString().replace("-", "").take(16)
             val rawBmp = ImageProcessingEngine.decodeSampledBitmap(sourceFile.absolutePath, 1800)
                 ?: throw IllegalStateException("Unable to decode captured image.")
-            val detectedQuad = ImageProcessingEngine.detectDocumentCorners(rawBmp)
 
             val origFile = File(vaultDir, "draft_orig_$pageId.jpg")
             ImageProcessingEngine.saveBitmapAsJpeg(rawBmp, origFile, 92)
 
-            val processed = ImageProcessingEngine.applyDocumentFilter(rawBmp, defaultFilter)
+            val detectedQuad = if (autoEdgeDetection) {
+                ImageProcessingEngine.detectDocumentCorners(rawBmp)
+            } else {
+                DocumentQuad.FULL_FRAME
+            }
+            val hasValidAutoQuad = autoEdgeDetection &&
+                detectedQuad.confidence > 0.30f &&
+                !detectedQuad.isFullFrame()
+            val initialQuad = if (hasValidAutoQuad) detectedQuad else DocumentQuad.FULL_FRAME
+            val cropSource = if (hasValidAutoQuad) {
+                DraftCropSource.AUTO_DETECTED
+            } else {
+                DraftCropSource.FULL_FRAME
+            }
+
+            val previewSource = if (hasValidAutoQuad) {
+                ImageProcessingEngine.warpPerspective(rawBmp, initialQuad)
+            } else {
+                rawBmp
+            }
+            val processed = ImageProcessingEngine.applyDocumentFilter(previewSource, defaultFilter)
             val prevFile = File(vaultDir, "draft_prev_$pageId.jpg")
             ImageProcessingEngine.saveBitmapAsJpeg(processed, prevFile, 88)
 
-            if (processed != rawBmp) processed.recycle()
+            if (processed != previewSource) processed.recycle()
+            if (previewSource != rawBmp) previewSource.recycle()
             rawBmp.recycle()
 
             BatchDraftPage(
                 id = pageId,
                 originalPath = origFile.absolutePath,
                 previewPath = prevFile.absolutePath,
-                quad = detectedQuad,
+                quad = initialQuad,
+                cropSource = cropSource,
                 filter = defaultFilter
             )
         }
@@ -131,7 +185,7 @@ class DocumentRepository(
         title: String,
         folderTag: String,
         drafts: List<BatchDraftPage>,
-        applyWarp: Boolean = true,
+        autoEdgeDetection: Boolean = true,
         onProgress: (Int, Int) -> Unit = { _, _ -> }
     ): DocumentEntity = withContext(Dispatchers.IO) {
         val docId = "doc_${UUID.randomUUID().toString().replace("-", "").take(16)}"
@@ -147,7 +201,7 @@ class DocumentRepository(
                 val origDest = File(docDir, "orig_${idx + 1}.jpg")
                 ImageProcessingEngine.saveBitmapAsJpeg(rawBmp, origDest, 92)
 
-                val warped = if (applyWarp) {
+                val warped = if (draft.shouldApplyPerspectiveWarp(autoEdgeDetection)) {
                     ImageProcessingEngine.warpPerspective(rawBmp, draft.quad)
                 } else {
                     rawBmp
