@@ -1,0 +1,80 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidDocType(docType) {
+      return docType in ['SCAN', 'PDF', 'DOCX', 'PPTX', 'MARKDOWN', 'TXT', 'CSV', 'JPG', 'PNG', 'IMAGE'];
+    }
+
+    function isValidCloudDocument(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.localId is string && isValidId(data.localId) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.docType is string && isValidDocType(data.docType) &&
+             data.pageCount is int && data.pageCount >= 0 && data.pageCount <= 500 &&
+             data.driveSynced is bool &&
+             data.byteSize is int && data.byteSize >= 0 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time &&
+             (!('ocrText' in data) || (data.ocrText is string && data.ocrText.size() <= 200000)) &&
+             (!('aiSummary' in data) || (data.aiSummary is string && data.aiSummary.size() <= 50000)) &&
+             (!('tags' in data) || (data.tags is list && data.tags.size() <= 10 &&
+               (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() <= 40))));
+    }
+
+    match /users/{userId}/documents/{docId} {
+      allow get: if isOwner(userId) && isValidId(docId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(docId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'localId', 'title', 'docType', 'pageCount',
+                         'driveSynced', 'byteSize', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'localId', 'title', 'docType', 'pageCount',
+                         'ocrText', 'aiSummary', 'tags', 'driveSynced', 'byteSize',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidCloudDocument(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(docId) &&
+                       isValidCloudDocument(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().localId == existing().localId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'title', 'docType', 'pageCount', 'ocrText', 'aiSummary',
+                         'tags', 'driveSynced', 'byteSize', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(docId);
+    }
+  }
+}

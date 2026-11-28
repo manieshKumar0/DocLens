@@ -1,0 +1,81 @@
+{
+  "entities": {
+    "CloudDocument": {
+      "title": "CloudDocument",
+      "description": "Synced document metadata and extracted OCR/AI text belonging to an authenticated user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "localId": {
+          "type": "string",
+          "description": "Deterministic local Room document UUID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Document display title (1-200 chars)."
+        },
+        "docType": {
+          "type": "string",
+          "enum": ["SCAN", "PDF", "DOCX", "PPTX", "MARKDOWN", "TXT", "CSV", "JPG", "PNG", "IMAGE"],
+          "description": "Document format classification."
+        },
+        "pageCount": {
+          "type": "integer",
+          "description": "Total pages in the document (0-500)."
+        },
+        "ocrText": {
+          "type": "string",
+          "description": "Optional extracted OCR text across all pages."
+        },
+        "aiSummary": {
+          "type": "string",
+          "description": "Optional Gemini AI structured extraction or summary."
+        },
+        "tags": {
+          "type": "string",
+          "description": "Optional list of up to 10 category tags."
+        },
+        "driveSynced": {
+          "type": "boolean",
+          "description": "Whether the user exported/backed up this file to Google Drive."
+        },
+        "byteSize": {
+          "type": "integer",
+          "description": "Approximate total file size in bytes."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "localId",
+        "title",
+        "docType",
+        "pageCount",
+        "driveSynced",
+        "byteSize",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/documents/{docId}": {
+      "schema": {
+        "$ref": "#/entities/CloudDocument"
+      },
+      "description": "User-scoped synced scanned documents, imported PDF/DOCX/PPTX metadata, and searchable OCR content."
+    }
+  }
+}

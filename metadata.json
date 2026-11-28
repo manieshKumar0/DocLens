@@ -1,0 +1,6 @@
+{
+  "name": "DocLens",
+  "description": "Offline-first OCR document scanner, PDF/Doc/PPT manager, batch edge detection, signature pad, and optional cloud & Google Drive sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DocLens</string>
+    <string name="scanner_hero_desc">DocLens holographic document scanner workspace</string>
+    <string name="app_logo_desc">DocLens application logo</string>
+</resources>
