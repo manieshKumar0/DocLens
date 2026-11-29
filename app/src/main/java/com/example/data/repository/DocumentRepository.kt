@@ -26,6 +26,15 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
 
+enum class CaptureSource(
+    val isPreCropped: Boolean,
+    val isPreEnhanced: Boolean
+) {
+    CUSTOM_CAMERA(isPreCropped = false, isPreEnhanced = false),
+    GALLERY_IMPORT(isPreCropped = false, isPreEnhanced = false),
+    GOOGLE_MLKIT_SCANNER(isPreCropped = true, isPreEnhanced = true)
+}
+
 enum class DraftCropSource {
     FULL_FRAME,
     AUTO_DETECTED,
@@ -40,8 +49,15 @@ data class BatchDraftPage(
     val cropSource: DraftCropSource = DraftCropSource.FULL_FRAME,
     val filter: ScanFilter = ScanFilter.MAGIC_COLOR,
     val rotationDegrees: Int = 0,
-    val extractedText: String = ""
+    val extractedText: String = "",
+    val captureSource: CaptureSource = CaptureSource.CUSTOM_CAMERA
 ) {
+    val isPreCropped: Boolean
+        get() = captureSource.isPreCropped
+
+    val isPreEnhanced: Boolean
+        get() = captureSource.isPreEnhanced
+
     fun shouldApplyPerspectiveWarp(autoEdgeDetectionEnabled: Boolean): Boolean {
         if (quad.isFullFrame()) return false
         return when (cropSource) {
@@ -64,6 +80,22 @@ data class BatchDraftPage(
         rotationDegrees = ((rotationDegrees + deltaDegrees) % 360 + 360) % 360
     )
 }
+
+data class IngestionPolicy(
+    val runAutoEdgeDetection: Boolean,
+    val initialFilter: ScanFilter
+)
+
+data class OcrRerunOutcome(
+    val ocrText: String,
+    val overwritten: Boolean,
+    val skippedDueToProtection: Boolean
+)
+
+data class OcrEditSyncResult(
+    val updatedPages: List<DocumentPageEntity>,
+    val combinedDocumentOcr: String
+)
 
 enum class ExportFormat(
     val label: String,
@@ -103,7 +135,8 @@ class DocumentRepository(
     suspend fun createDraftPageFromFile(
         sourceFile: File,
         defaultFilter: ScanFilter,
-        autoEdgeDetection: Boolean = true
+        autoEdgeDetection: Boolean = true,
+        captureSource: CaptureSource = CaptureSource.CUSTOM_CAMERA
     ): BatchDraftPage =
         withContext(Dispatchers.IO) {
             val pageId = UUID.randomUUID().toString().replace("-", "").take(16)
@@ -112,11 +145,56 @@ class DocumentRepository(
             val origFile = File(vaultDir, "draft_orig_$pageId.$ext")
             val prevFile = File(vaultDir, "draft_prev_$pageId.jpg")
             val exifOrientation = ImageProcessingEngine.readExifOrientation(sourceFile.absolutePath)
+            val policy = resolveIngestionPolicy(
+                captureSource = captureSource,
+                preferredFilter = defaultFilter,
+                autoEdgeDetection = autoEdgeDetection
+            )
+            val needsInitialPreviewGeneration = policy.runAutoEdgeDetection || policy.initialFilter != ScanFilter.ORIGINAL
 
             var previewWorkBmp: Bitmap? = null
             var previewSource: Bitmap? = null
             var processed: Bitmap? = null
             try {
+                if (!needsInitialPreviewGeneration) {
+                    if (ImageProcessingEngine.shouldCopySourceWithoutReencoding(exifOrientation)) {
+                        copyFileSafely(sourceFile, origFile)
+                    } else {
+                        val decoded = ImageProcessingEngine.decodeSampledBitmap(
+                            path = sourceFile.absolutePath,
+                            maxDimension = 4096,
+                            normalizeExif = false
+                        ) ?: throw IllegalStateException("Unable to decode captured image.")
+                        val upright = try {
+                            ImageProcessingEngine.applyExifOrientation(decoded, exifOrientation)
+                        } catch (e: Exception) {
+                            decoded.recycle()
+                            throw e
+                        }
+                        if (upright !== decoded) decoded.recycle()
+                        try {
+                            ImageProcessingEngine.saveBitmap(
+                                bitmap = upright,
+                                file = origFile,
+                                preferPng = preferPng,
+                                quality = 95
+                            )
+                        } finally {
+                            if (!upright.isRecycled) upright.recycle()
+                        }
+                    }
+
+                    return@withContext BatchDraftPage(
+                        id = pageId,
+                        originalPath = origFile.absolutePath,
+                        previewPath = origFile.absolutePath,
+                        quad = DocumentQuad.FULL_FRAME,
+                        cropSource = DraftCropSource.FULL_FRAME,
+                        filter = policy.initialFilter,
+                        captureSource = captureSource
+                    )
+                }
+
                 val workBmp: Bitmap = if (ImageProcessingEngine.shouldCopySourceWithoutReencoding(exifOrientation)) {
                     copyFileSafely(sourceFile, origFile)
                     val preview = ImageProcessingEngine.decodeSampledBitmap(
@@ -163,12 +241,12 @@ class DocumentRepository(
                         throw e
                     }
                 }
-                val detectedQuad = if (autoEdgeDetection) {
+                val detectedQuad = if (policy.runAutoEdgeDetection) {
                     ImageProcessingEngine.detectDocumentCorners(workBmp)
                 } else {
                     DocumentQuad.FULL_FRAME
                 }
-                val hasValidAutoQuad = autoEdgeDetection &&
+                val hasValidAutoQuad = policy.runAutoEdgeDetection &&
                     detectedQuad.confidence > 0.30f &&
                     !detectedQuad.isFullFrame()
                 val initialQuad = if (hasValidAutoQuad) detectedQuad else DocumentQuad.FULL_FRAME
@@ -183,7 +261,7 @@ class DocumentRepository(
                 } else {
                     workBmp
                 }
-                processed = ImageProcessingEngine.applyDocumentFilter(previewSource, defaultFilter)
+                processed = ImageProcessingEngine.applyDocumentFilter(previewSource, policy.initialFilter)
                 ImageProcessingEngine.saveBitmapAsJpeg(processed, prevFile, 88)
 
                 BatchDraftPage(
@@ -192,7 +270,8 @@ class DocumentRepository(
                     previewPath = prevFile.absolutePath,
                     quad = initialQuad,
                     cropSource = cropSource,
-                    filter = defaultFilter
+                    filter = policy.initialFilter,
+                    captureSource = captureSource
                 )
             } catch (e: Exception) {
                 origFile.delete()
@@ -209,6 +288,14 @@ class DocumentRepository(
         draft: BatchDraftPage,
         applyPerspectiveWarp: Boolean
     ): BatchDraftPage = withContext(Dispatchers.IO) {
+        if (!needsPixelReprocessing(applyPerspectiveWarp, draft.rotationDegrees, draft.filter)) {
+            val oldPreview = draft.previewPath
+            if (oldPreview != draft.originalPath) {
+                File(oldPreview).takeIf { isDraftTempFileName(it.name) }?.delete()
+            }
+            return@withContext draft.copy(previewPath = draft.originalPath)
+        }
+
         val rawBmp = ImageProcessingEngine.decodeSampledBitmap(
             path = draft.originalPath,
             maxDimension = 1400,
@@ -257,7 +344,6 @@ class DocumentRepository(
         val docDir = File(vaultDir, docId).apply { mkdirs() }
         val pageEntities = mutableListOf<DocumentPageEntity>()
         val pageImagePaths = mutableListOf<String>()
-        val combinedOcr = StringBuilder()
 
         try {
             drafts.forEachIndexed { idx, draft ->
@@ -329,13 +415,6 @@ class DocumentRepository(
                     }
                 }
 
-                if (pageOcrText.isNotBlank()) {
-                    if (drafts.size > 1) {
-                        combinedOcr.append("--- Page ${idx + 1} ---\n")
-                    }
-                    combinedOcr.append(pageOcrText).append("\n\n")
-                }
-
                 pageImagePaths.add(pageDest.absolutePath)
                 pageEntities.add(
                     DocumentPageEntity(
@@ -346,7 +425,7 @@ class DocumentRepository(
                         originalImagePath = origDest.absolutePath,
                         baseImagePath = pageDest.absolutePath,
                         filterMode = draft.filter.name,
-                        extractedText = pageOcrText,
+                        extractedText = pageOcrText.trim(),
                         rotationDegrees = draft.rotationDegrees
                     )
                 )
@@ -367,7 +446,7 @@ class DocumentRepository(
                 docType = DocType.SCAN.name,
                 folderTag = folderTag.ifBlank { "Scans" },
                 pageCount = pageEntities.size,
-                ocrText = combinedOcr.toString().trim(),
+                ocrText = buildCombinedOcrText(pageEntities),
                 sourceFilePath = if (pdfOut.exists()) pdfOut.absolutePath else "",
                 thumbnailPath = pageEntities.firstOrNull()?.imagePath.orEmpty(),
                 byteSize = totalBytes,
@@ -409,15 +488,10 @@ class DocumentRepository(
                             FileOutputStream(pdfDest).use { output -> input.copyTo(output) }
                         } ?: 0L
 
-                        val ocrBuilder = StringBuilder()
                         val pageCount = DocumentFormatEngine.renderPdfPagesSequentially(pdfDest, maxPages = 25) { pageIdx, bmp ->
                             val pageFile = File(docDir, "page_${pageIdx + 1}.jpg")
                             ImageProcessingEngine.saveBitmapAsJpeg(bmp, pageFile, 92)
-                            val pageText = ocrEngine.extractTextOffline(bmp).fullText
-                            if (pageText.isNotBlank()) {
-                                ocrBuilder.append("--- Page ${pageIdx + 1} ---\n")
-                                ocrBuilder.append(pageText).append("\n\n")
-                            }
+                            val pageText = ocrEngine.extractTextOffline(bmp).fullText.trim()
                             pageEntities.add(
                                 DocumentPageEntity(
                                     id = "${docId}_p${pageIdx + 1}",
@@ -439,7 +513,7 @@ class DocumentRepository(
                             docType = DocType.PDF.name,
                             folderTag = DocType.PDF.label,
                             pageCount = pageCount.coerceAtLeast(1),
-                            ocrText = ocrBuilder.toString().trim(),
+                            ocrText = buildCombinedOcrText(pageEntities),
                             sourceFilePath = pdfDest.absolutePath,
                             thumbnailPath = pageEntities.firstOrNull()?.imagePath.orEmpty(),
                             byteSize = byteSize.takeIf { it > 0L } ?: pdfDest.length(),
@@ -605,45 +679,123 @@ class DocumentRepository(
         importedDocs
     }
 
-    suspend fun runOfflineOcrOnDocument(documentId: String): String = withContext(Dispatchers.IO) {
-        val docWithPages = dao.getDocumentWithPages(documentId) ?: return@withContext ""
-        val combined = StringBuilder()
-        docWithPages.orderedPages.forEachIndexed { idx, page ->
-            val bmp = ImageProcessingEngine.decodeSampledBitmap(page.imagePath, 2200)
-            if (bmp != null) {
-                val res = try {
-                    ocrEngine.extractTextOffline(bmp)
-                } finally {
-                    bmp.recycle()
-                }
-                dao.updatePage(page.copy(extractedText = res.fullText))
-                if (res.fullText.isNotBlank()) {
-                    if (docWithPages.orderedPages.size > 1) {
-                        combined.append("--- Page ${idx + 1} ---\n")
+    suspend fun runOfflineOcrOnDocument(
+        documentId: String,
+        overwriteExisting: Boolean = false
+    ): OcrRerunOutcome = withContext(Dispatchers.IO) {
+        pageMutationMutex.withLock {
+            val docWithPages = dao.getDocumentWithPages(documentId)
+                ?: return@withLock OcrRerunOutcome("", overwritten = false, skippedDueToProtection = false)
+            if (!overwriteExisting && hasProtectedOcrContent(docWithPages)) {
+                return@withLock OcrRerunOutcome(
+                    ocrText = docWithPages.document.ocrText,
+                    overwritten = false,
+                    skippedDueToProtection = true
+                )
+            }
+            val ordered = docWithPages.orderedPages
+            val updatedPages = mutableListOf<DocumentPageEntity>()
+            ordered.forEach { page ->
+                val bmp = ImageProcessingEngine.decodeSampledBitmap(page.imagePath, 2200)
+                if (bmp != null) {
+                    val res = try {
+                        ocrEngine.extractTextOffline(bmp)
+                    } finally {
+                        bmp.recycle()
                     }
-                    combined.append(res.fullText).append("\n\n")
+                    updatedPages.add(page.copy(extractedText = res.fullText.trim()))
+                } else {
+                    updatedPages.add(page)
                 }
             }
+            val finalText = buildCombinedOcrText(updatedPages)
+            if (finalText.isNotBlank()) {
+                updatedPages.forEach { updated ->
+                    dao.updatePage(updated)
+                }
+                dao.updateOcrText(
+                    documentId = documentId,
+                    ocrText = finalText,
+                    updatedAt = System.currentTimeMillis(),
+                    syncStatus = SyncStatus.PENDING_SYNC.name
+                )
+                OcrRerunOutcome(
+                    ocrText = finalText,
+                    overwritten = true,
+                    skippedDueToProtection = false
+                )
+            } else {
+                OcrRerunOutcome(
+                    ocrText = "",
+                    overwritten = false,
+                    skippedDueToProtection = false
+                )
+            }
         }
-        val finalText = combined.toString().trim()
-        if (finalText.isNotBlank()) {
+    }
+
+    suspend fun updatePageOcrAndRebuildDocument(
+        documentId: String,
+        pageId: String,
+        pageOcrText: String
+    ): String = withContext(Dispatchers.IO) {
+        pageMutationMutex.withLock {
+            val docWithPages = dao.getDocumentWithPages(documentId) ?: return@withLock ""
+            val ordered = docWithPages.orderedPages
+            if (ordered.none { it.id == pageId }) {
+                return@withLock docWithPages.document.ocrText
+            }
+            val syncResult = mergePageOcrUpdate(
+                currentDocumentOcr = docWithPages.document.ocrText,
+                pages = ordered,
+                targetPageId = pageId,
+                newPageOcrText = pageOcrText
+            )
+            syncResult.updatedPages.forEach { updatedPage ->
+                val existing = ordered.firstOrNull { it.id == updatedPage.id }
+                if (existing != updatedPage) {
+                    dao.updatePage(updatedPage)
+                }
+            }
+            if (syncResult.combinedDocumentOcr != docWithPages.document.ocrText) {
+                dao.updateOcrText(
+                    documentId = documentId,
+                    ocrText = syncResult.combinedDocumentOcr,
+                    updatedAt = System.currentTimeMillis(),
+                    syncStatus = SyncStatus.PENDING_SYNC.name
+                )
+            }
+            syncResult.combinedDocumentOcr
+        }
+    }
+
+    suspend fun updateOcrText(documentId: String, text: String) = withContext(Dispatchers.IO) {
+        pageMutationMutex.withLock {
+            val docWithPages = dao.getDocumentWithPages(documentId)
+            if (docWithPages == null) {
+                dao.updateOcrText(
+                    documentId = documentId,
+                    ocrText = text.trim(),
+                    updatedAt = System.currentTimeMillis(),
+                    syncStatus = SyncStatus.PENDING_SYNC.name
+                )
+                return@withLock
+            }
+            val ordered = docWithPages.orderedPages
+            val syncResult = synchronizeOcrEdit(ordered, text)
+            syncResult.updatedPages.forEach { updatedPage ->
+                val existing = ordered.firstOrNull { it.id == updatedPage.id }
+                if (existing != updatedPage) {
+                    dao.updatePage(updatedPage)
+                }
+            }
             dao.updateOcrText(
                 documentId = documentId,
-                ocrText = finalText,
+                ocrText = syncResult.combinedDocumentOcr,
                 updatedAt = System.currentTimeMillis(),
                 syncStatus = SyncStatus.PENDING_SYNC.name
             )
         }
-        finalText
-    }
-
-    suspend fun updateOcrText(documentId: String, text: String) = withContext(Dispatchers.IO) {
-        dao.updateOcrText(
-            documentId = documentId,
-            ocrText = text,
-            updatedAt = System.currentTimeMillis(),
-            syncStatus = SyncStatus.PENDING_SYNC.name
-        )
     }
 
     suspend fun updateAiSummary(documentId: String, summary: String) = withContext(Dispatchers.IO) {
@@ -1077,27 +1229,8 @@ class DocumentRepository(
         }
     }
 
-    private fun buildExportCsv(docWithPages: DocumentWithPages): String {
-        fun csvCell(value: String): String {
-            val escaped = value.replace("\"", "\"\"")
-            return "\"$escaped\""
-        }
-        val sb = StringBuilder()
-        sb.append("Page,Title,Extracted Text\n")
-        val doc = docWithPages.document
-        val pages = docWithPages.orderedPages
-        if (pages.isEmpty()) {
-            sb.append("1,${csvCell(doc.title)},${csvCell(doc.ocrText)}\n")
-        } else {
-            pages.forEachIndexed { idx, page ->
-                val text = page.extractedText.ifBlank {
-                    if (idx == 0) doc.ocrText else ""
-                }
-                sb.append("${idx + 1},${csvCell(doc.title)},${csvCell(text)}\n")
-            }
-        }
-        return sb.toString()
-    }
+    private fun buildExportCsv(docWithPages: DocumentWithPages): String =
+        buildExportCsvText(docWithPages)
 
     private fun buildExportBodyText(doc: DocumentEntity): String {
         val sb = StringBuilder()
@@ -1175,6 +1308,229 @@ class DocumentRepository(
         cleanupOrphanedDraftFilesInternal(vaultDir, activePaths)
 
     companion object {
+        private val PAGE_HEADER_REGEX = Regex("""^---\s*Page\s+(\d+)\s*---\s*$""", RegexOption.MULTILINE)
+        private val AI_PAGE_HEADER_REGEX = Regex("""^---\s*Page\s+(\d+)\s+\(AI OCR\)\s*---\s*$""", RegexOption.MULTILINE)
+
+        private fun normalizeLineEndings(text: String): String = text.replace("\r\n", "\n").trim()
+
+        fun resolveIngestionPolicy(
+            captureSource: CaptureSource,
+            preferredFilter: ScanFilter,
+            autoEdgeDetection: Boolean
+        ): IngestionPolicy = IngestionPolicy(
+            runAutoEdgeDetection = if (captureSource.isPreCropped) false else autoEdgeDetection,
+            initialFilter = if (captureSource.isPreEnhanced) ScanFilter.ORIGINAL else preferredFilter
+        )
+
+        fun hasProtectedOcrContent(docWithPages: DocumentWithPages): Boolean =
+            hasProtectedOcrContent(
+                documentOcrText = docWithPages.document.ocrText,
+                aiSummary = docWithPages.document.aiSummary,
+                pageTexts = docWithPages.pages.map { it.extractedText }
+            )
+
+        fun hasProtectedOcrContent(
+            documentOcrText: String,
+            aiSummary: String = "",
+            pageTexts: List<String> = emptyList()
+        ): Boolean =
+            documentOcrText.isNotBlank() ||
+                aiSummary.isNotBlank() ||
+                pageTexts.any { it.isNotBlank() }
+
+        fun buildCombinedOcrText(pages: List<DocumentPageEntity>): String {
+            if (pages.isEmpty()) return ""
+            val ordered = pages.sortedBy { it.pageIndex }
+            if (ordered.size == 1) {
+                return ordered.first().extractedText.trim()
+            }
+            val sb = StringBuilder()
+            ordered.forEachIndexed { idx, page ->
+                val pageText = page.extractedText.trim()
+                if (pageText.isNotBlank()) {
+                    if (sb.isNotEmpty()) sb.append("\n\n")
+                    sb.append("--- Page ${idx + 1} ---\n").append(pageText)
+                }
+            }
+            return sb.toString().trim()
+        }
+
+        fun parsePageOcrSections(text: String, pageCount: Int): Map<Int, String>? {
+            if (pageCount <= 1) return null
+            val matches = PAGE_HEADER_REGEX.findAll(text).toList()
+            if (matches.isEmpty()) return null
+            val preamble = text.substring(0, matches.first().range.first)
+            if (preamble.isNotBlank()) return null
+
+            val sections = linkedMapOf<Int, String>()
+            for (i in matches.indices) {
+                val match = matches[i]
+                val pageNum = match.groupValues[1].toIntOrNull() ?: return null
+                if (pageNum < 1 || pageNum > pageCount) return null
+                val pageIdx = pageNum - 1
+                if (sections.containsKey(pageIdx)) return null
+                val contentStart = match.range.last + 1
+                val contentEnd = if (i + 1 < matches.size) matches[i + 1].range.first else text.length
+                val body = text.substring(contentStart, contentEnd).trim()
+                sections[pageIdx] = body
+            }
+            return sections
+        }
+
+        fun synchronizeOcrEdit(
+            pages: List<DocumentPageEntity>,
+            editedText: String
+        ): OcrEditSyncResult {
+            val ordered = pages.sortedBy { it.pageIndex }
+            val trimmed = editedText.trim()
+            if (ordered.isEmpty()) {
+                return OcrEditSyncResult(emptyList(), trimmed)
+            }
+            if (ordered.size == 1) {
+                val updated = listOf(ordered.first().copy(extractedText = trimmed))
+                return OcrEditSyncResult(updated, trimmed)
+            }
+            if (trimmed.isEmpty()) {
+                val cleared = ordered.map { it.copy(extractedText = "") }
+                return OcrEditSyncResult(cleared, "")
+            }
+            val parsed = parsePageOcrSections(editedText, ordered.size)
+            if (parsed != null) {
+                val updated = ordered.mapIndexed { idx, page ->
+                    page.copy(extractedText = parsed[idx].orEmpty())
+                }
+                return OcrEditSyncResult(updated, buildCombinedOcrText(updated))
+            }
+            // UI only edited document-wide text without page markers; do not fabricate per-page splits
+            return OcrEditSyncResult(ordered, trimmed)
+        }
+
+        fun extractAiPageSections(text: String, pageCount: Int): Pair<String, Map<Int, String>> {
+            val trimmed = text.trim()
+            if (trimmed.isEmpty() || pageCount <= 0) return trimmed to emptyMap()
+            val matches = AI_PAGE_HEADER_REGEX.findAll(trimmed).toList()
+            if (matches.isEmpty()) return trimmed to emptyMap()
+
+            val baseText = trimmed.substring(0, matches.first().range.first).trim()
+            val sections = sortedMapOf<Int, String>()
+            for (i in matches.indices) {
+                val match = matches[i]
+                val pageNum = match.groupValues[1].toIntOrNull()
+                if (pageNum == null || pageNum < 1 || pageNum > pageCount) {
+                    return trimmed to emptyMap()
+                }
+                val contentStart = match.range.last + 1
+                val contentEnd = if (i + 1 < matches.size) matches[i + 1].range.first else trimmed.length
+                val body = trimmed.substring(contentStart, contentEnd).trim()
+                if (body.isNotEmpty()) {
+                    sections[pageNum] = body
+                }
+            }
+            return baseText to sections
+        }
+
+        fun mergePageOcrUpdate(
+            currentDocumentOcr: String,
+            pages: List<DocumentPageEntity>,
+            targetPageId: String,
+            newPageOcrText: String
+        ): OcrEditSyncResult {
+            val ordered = pages.sortedBy { it.pageIndex }
+            val targetIdx = ordered.indexOfFirst { it.id == targetPageId }
+            val priorDocOcr = currentDocumentOcr.trim()
+            if (targetIdx == -1) {
+                return OcrEditSyncResult(ordered, priorDocOcr)
+            }
+
+            val cleanedPageText = newPageOcrText.trim()
+            if (ordered.size == 1) {
+                if (cleanedPageText.isEmpty() && priorDocOcr.isNotBlank() && ordered.first().extractedText.isBlank()) {
+                    return OcrEditSyncResult(ordered, priorDocOcr)
+                }
+                val updated = listOf(ordered.first().copy(extractedText = cleanedPageText))
+                return OcrEditSyncResult(updated, cleanedPageText)
+            }
+
+            val priorCombined = buildCombinedOcrText(ordered)
+            val isPageDataReliable = priorDocOcr.isEmpty() ||
+                normalizeLineEndings(priorDocOcr) == normalizeLineEndings(priorCombined)
+
+            val updatedOrdered = ordered.mapIndexed { idx, page ->
+                if (idx == targetIdx) page.copy(extractedText = cleanedPageText) else page
+            }
+
+            if (isPageDataReliable) {
+                return OcrEditSyncResult(updatedOrdered, buildCombinedOcrText(updatedOrdered))
+            }
+
+            val (baseText, existingAiSections) = extractAiPageSections(priorDocOcr, ordered.size)
+            val updatedAiSections = sortedMapOf<Int, String>().apply {
+                putAll(existingAiSections)
+                val targetPageNumber = targetIdx + 1
+                if (cleanedPageText.isNotEmpty()) {
+                    put(targetPageNumber, cleanedPageText)
+                } else {
+                    remove(targetPageNumber)
+                }
+            }
+
+            val mergedDocOcr = buildString {
+                if (baseText.isNotBlank()) {
+                    append(baseText)
+                }
+                updatedAiSections.forEach { (pageNum, body) ->
+                    if (body.isNotBlank()) {
+                        if (isNotEmpty()) append("\n\n")
+                        append("--- Page ").append(pageNum).append(" (AI OCR) ---\n").append(body)
+                    }
+                }
+            }.trim()
+
+            return OcrEditSyncResult(updatedOrdered, mergedDocOcr)
+        }
+
+        fun buildExportCsvText(docWithPages: DocumentWithPages): String {
+            fun csvCell(value: String): String {
+                val escaped = value.replace("\"", "\"\"")
+                return "\"$escaped\""
+            }
+            val sb = StringBuilder()
+            sb.append("Page,Title,Extracted Text\n")
+            val doc = docWithPages.document
+            val pages = docWithPages.orderedPages
+            if (pages.isEmpty()) {
+                sb.append("1,${csvCell(doc.title)},${csvCell(doc.ocrText)}\n")
+                return sb.toString()
+            }
+            val combinedFromPages = buildCombinedOcrText(pages)
+            val docOcrTrimmed = doc.ocrText.trim()
+            val hasDocumentLevelOverride = normalizeLineEndings(docOcrTrimmed) != normalizeLineEndings(combinedFromPages) &&
+                (docOcrTrimmed.isNotEmpty() || pages.any { it.extractedText.isNotBlank() })
+
+            if (hasDocumentLevelOverride) {
+                val (baseText, aiSections) = extractAiPageSections(docOcrTrimmed, pages.size)
+                pages.forEachIndexed { idx, _ ->
+                    val pageAi = aiSections[idx + 1].orEmpty()
+                    val text = when {
+                        idx == 0 && baseText.isNotBlank() && pageAi.isNotBlank() -> "$baseText\n\n$pageAi"
+                        idx == 0 && baseText.isNotBlank() -> baseText
+                        else -> pageAi
+                    }
+                    sb.append("${idx + 1},${csvCell(doc.title)},${csvCell(text)}\n")
+                }
+            } else {
+                pages.forEachIndexed { idx, page ->
+                    val text = if (pages.size == 1) {
+                        page.extractedText.ifBlank { docOcrTrimmed }
+                    } else {
+                        page.extractedText
+                    }
+                    sb.append("${idx + 1},${csvCell(doc.title)},${csvCell(text)}\n")
+                }
+            }
+            return sb.toString()
+        }
+
         fun isDraftTempFileName(name: String): Boolean =
             name.startsWith("draft_orig_") || name.startsWith("draft_prev_")
 

@@ -167,6 +167,7 @@ fun DocumentDetailScreen(
     var activeSigEdit by remember { mutableStateOf<ActiveSignatureEdit?>(null) }
 
     var showOcrSheet by remember { mutableStateOf(false) }
+    var showOfflineOcrOverwriteDialog by remember { mutableStateOf(false) }
     var transferSheetMode by remember { mutableStateOf<TransferActionMode?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var pendingExportFormat by remember { mutableStateOf(ExportFormat.PDF) }
@@ -387,7 +388,16 @@ fun DocumentDetailScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
-                        onClick = { viewModel.runOfflineOcrOnDocument(doc.id) },
+                        onClick = {
+                            val hasExistingOcr = editableOcr.isNotBlank() ||
+                                doc.ocrText.isNotBlank() ||
+                                pages.any { it.extractedText.isNotBlank() }
+                            if (hasExistingOcr) {
+                                showOfflineOcrOverwriteDialog = true
+                            } else {
+                                viewModel.runOfflineOcrOnDocument(doc.id, forceOverwrite = true)
+                            }
+                        },
                         modifier = Modifier
                             .weight(1f)
                             .testTag("run_offline_ocr_button")
@@ -397,8 +407,8 @@ fun DocumentDetailScreen(
                     Button(
                         onClick = {
                             val pagePath = currentPage?.imagePath
-                            if (pagePath != null) {
-                                viewModel.runAiProEnhanceOnPage(doc.id, pagePath)
+                            if (currentPage != null && pagePath != null) {
+                                viewModel.runAiProEnhanceOnPage(doc.id, currentPage.id, pagePath)
                             } else {
                                 viewModel.summarizeDocumentTextWithAi(
                                     doc.id,
@@ -415,6 +425,29 @@ fun DocumentDetailScreen(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("AI Pro OCR")
                     }
+                }
+
+                if (showOfflineOcrOverwriteDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showOfflineOcrOverwriteDialog = false },
+                        title = { Text("Replace Existing OCR Text?") },
+                        text = {
+                            Text("Running Offline OCR again will overwrite current manual edits or AI-enhanced text across all pages of this document.")
+                        },
+                        confirmButton = {
+                            Button(onClick = {
+                                showOfflineOcrOverwriteDialog = false
+                                viewModel.runOfflineOcrOnDocument(doc.id, forceOverwrite = true)
+                            }) {
+                                Text("Replace OCR")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showOfflineOcrOverwriteDialog = false }) {
+                                Text("Cancel")
+                            }
+                        }
+                    )
                 }
 
                 when (val ai = aiState) {

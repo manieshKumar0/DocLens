@@ -101,6 +101,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.data.local.ScanFilter
 import com.example.data.repository.BatchDraftPage
+import com.example.data.repository.CaptureSource
 import com.example.engine.DocumentQuad
 import com.example.engine.ImageProcessingEngine
 import com.example.ui.theme.DeepInkAbyss
@@ -180,7 +181,7 @@ fun ScannerScreen(
         ActivityResultContracts.PickMultipleVisualMedia(maxItems = 20)
     ) { uris ->
         if (uris.isNotEmpty()) {
-            viewModel.addImageUrisToBatch(context, uris)
+            viewModel.addImageUrisToBatch(context, uris, CaptureSource.GALLERY_IMPORT)
             isReviewMode = true
         }
     }
@@ -193,7 +194,7 @@ fun ScannerScreen(
             val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
             val uris = scanResult?.pages?.map { it.imageUri }.orEmpty()
             if (uris.isNotEmpty()) {
-                viewModel.addImageUrisToBatch(context, uris)
+                viewModel.addImageUrisToBatch(context, uris, CaptureSource.GOOGLE_MLKIT_SCANNER)
                 isReviewMode = true
             }
         }

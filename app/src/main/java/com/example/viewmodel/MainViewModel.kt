@@ -13,6 +13,7 @@ import com.example.data.local.ScanFilter
 import com.example.data.local.SettingsPreferences
 import com.example.data.local.UserPreferences
 import com.example.data.repository.BatchDraftPage
+import com.example.data.repository.CaptureSource
 import com.example.data.repository.DocumentRepository
 import com.example.data.repository.ExportFormat
 import com.example.engine.DocumentFormatEngine
@@ -162,7 +163,8 @@ class MainViewModel(
                 val draft = repository.createDraftPageFromFile(
                     sourceFile = file,
                     defaultFilter = prefs.defaultFilter,
-                    autoEdgeDetection = prefs.autoEdgeDetection
+                    autoEdgeDetection = prefs.autoEdgeDetection,
+                    captureSource = CaptureSource.CUSTOM_CAMERA
                 )
                 _batchQueue.update { it + draft }
             } catch (e: CancellationException) {
@@ -177,9 +179,18 @@ class MainViewModel(
         }
     }
 
-    fun addImageUrisToBatch(context: android.content.Context, uris: List<Uri>) {
+    fun addImageUrisToBatch(
+        context: android.content.Context,
+        uris: List<Uri>,
+        captureSource: CaptureSource = CaptureSource.GALLERY_IMPORT
+    ) {
         viewModelScope.launch {
-            _batchProgress.value = BatchProgress(true, 0, uris.size, "Detecting document edges...")
+            val initialLabel = if (captureSource == CaptureSource.GOOGLE_MLKIT_SCANNER) {
+                "Importing scanned pages..."
+            } else {
+                "Detecting document edges..."
+            }
+            _batchProgress.value = BatchProgress(true, 0, uris.size, initialLabel)
             try {
                 val prefs = userPreferences.value
                 uris.forEachIndexed { idx, uri ->
@@ -199,7 +210,8 @@ class MainViewModel(
                             val draft = repository.createDraftPageFromFile(
                                 sourceFile = temp,
                                 defaultFilter = prefs.defaultFilter,
-                                autoEdgeDetection = prefs.autoEdgeDetection
+                                autoEdgeDetection = prefs.autoEdgeDetection,
+                                captureSource = captureSource
                             )
                             _batchQueue.update { it + draft }
                         }
@@ -372,15 +384,18 @@ class MainViewModel(
         }
     }
 
-    fun runOfflineOcrOnDocument(docId: String) {
+    fun runOfflineOcrOnDocument(docId: String, forceOverwrite: Boolean = false) {
         viewModelScope.launch {
             _batchProgress.value = BatchProgress(true, 1, 1, "Extracting text offline...")
             try {
-                val text = repository.runOfflineOcrOnDocument(docId)
-                _statusBanner.value = if (text.isNotBlank()) {
-                    "Offline OCR extracted ${text.split(Regex("\\s+")).size} words"
-                } else {
-                    "No legible text detected on pages."
+                val outcome = repository.runOfflineOcrOnDocument(
+                    documentId = docId,
+                    overwriteExisting = forceOverwrite
+                )
+                _statusBanner.value = when {
+                    outcome.skippedDueToProtection -> "Existing OCR text preserved. Confirm overwrite to replace."
+                    outcome.ocrText.isNotBlank() -> "Offline OCR extracted ${outcome.ocrText.split(Regex("\\s+")).size} words"
+                    else -> "No legible text detected on pages."
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -392,7 +407,7 @@ class MainViewModel(
         }
     }
 
-    fun runAiProEnhanceOnPage(docId: String, pageImagePath: String) {
+    fun runAiProEnhanceOnPage(docId: String, pageId: String, pageImagePath: String) {
         viewModelScope.launch {
             _aiState.value = AiUiState.Loading
             try {
@@ -414,10 +429,18 @@ class MainViewModel(
                     }
                     repository.updateAiSummary(docId, formattedSummary)
                     if (extraction.cleanedMarkdown.isNotBlank()) {
-                        repository.updateOcrText(docId, extraction.cleanedMarkdown)
+                        repository.updatePageOcrAndRebuildDocument(
+                            documentId = docId,
+                            pageId = pageId,
+                            pageOcrText = extraction.cleanedMarkdown
+                        )
                     }
                     _aiState.value = AiUiState.Success(formattedSummary, extraction)
-                    _statusBanner.value = "AI Pro OCR enhanced text & summary"
+                    _statusBanner.value = if (extraction.cleanedMarkdown.isNotBlank()) {
+                        "AI Pro OCR enhanced page text & summary"
+                    } else {
+                        "AI Pro summary saved; existing page OCR preserved"
+                    }
                 }.onFailure { err ->
                     _aiState.value = AiUiState.Error(err.localizedMessage ?: "AI Pro OCR failed.")
                 }
