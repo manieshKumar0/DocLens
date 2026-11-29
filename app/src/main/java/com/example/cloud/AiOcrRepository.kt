@@ -50,17 +50,21 @@ class AiOcrRepository {
     suspend fun enhanceScanWithAi(bitmap: Bitmap): Result<AiOcrExtraction> {
         return try {
             val scaled = downscaleForPayload(bitmap, maxSide = 1600)
-            val response = withTimeout(60_000L) {
-                visionStructuredModel.generateContent(
-                    content {
-                        image(scaled)
-                        text(
-                            "Perform top-quality document OCR on this scanned page. " +
-                                "Fix skewed line breaks, preserve tables in Markdown, extract key fields, " +
-                                "and summarize accurately."
-                        )
-                    }
-                )
+            val response = try {
+                withTimeout(60_000L) {
+                    visionStructuredModel.generateContent(
+                        content {
+                            image(scaled)
+                            text(
+                                "Perform top-quality document OCR on this scanned page. " +
+                                    "Fix skewed line breaks, preserve tables in Markdown, extract key fields, " +
+                                    "and summarize accurately."
+                            )
+                        }
+                    )
+                }
+            } finally {
+                if (scaled !== bitmap) scaled.recycle()
             }
             val rawJson = response.text
                 ?: return Result.failure(IllegalStateException("AI model returned an empty response."))

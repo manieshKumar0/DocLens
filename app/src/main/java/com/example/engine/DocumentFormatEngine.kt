@@ -226,6 +226,36 @@ object DocumentFormatEngine {
         return result
     }
 
+    inline fun renderPdfPagesSequentially(
+        pdfFile: File,
+        maxPages: Int = 25,
+        onPage: (pageIndex: Int, bitmap: Bitmap) -> Unit
+    ): Int {
+        var renderedCount = 0
+        ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            PdfRenderer(pfd).use { renderer ->
+                val count = min(renderer.pageCount, maxPages)
+                for (i in 0 until count) {
+                    renderer.openPage(i).use { page ->
+                        val scale = (1440f / max(1, page.width)).coerceIn(1f, 2.5f)
+                        val w = (page.width * scale).toInt().coerceAtLeast(300)
+                        val h = (page.height * scale).toInt().coerceAtLeast(400)
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        try {
+                            bmp.eraseColor(Color.WHITE)
+                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            onPage(i, bmp)
+                            renderedCount++
+                        } finally {
+                            bmp.recycle()
+                        }
+                    }
+                }
+            }
+        }
+        return renderedCount
+    }
+
     fun exportBitmapsToPdf(bitmaps: List<Bitmap>, outFile: File) {
         outFile.parentFile?.mkdirs()
         val pdfDocument = PdfDocument()
@@ -246,6 +276,45 @@ object DocumentFormatEngine {
         } finally {
             pdfDocument.close()
         }
+    }
+
+    fun exportImagePathsToPdf(
+        imagePaths: List<String>,
+        outFile: File,
+        maxDimension: Int = 2400
+    ): Int {
+        if (imagePaths.isEmpty()) return 0
+        outFile.parentFile?.mkdirs()
+        val pdfDocument = PdfDocument()
+        var writtenPages = 0
+        try {
+            imagePaths.forEachIndexed { index, path ->
+                val bitmap = ImageProcessingEngine.decodeSampledBitmap(path, maxDimension)
+                if (bitmap != null) {
+                    try {
+                        val pageWidth = bitmap.width.coerceIn(720, 1654)
+                        val ratio = bitmap.height.toFloat() / max(1, bitmap.width).toFloat()
+                        val pageHeight = max(400, (pageWidth * ratio).toInt())
+                        val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, index + 1).create()
+                        val page = pdfDocument.startPage(pageInfo)
+                        val destRect = RectF(0f, 0f, pageWidth.toFloat(), pageHeight.toFloat())
+                        page.canvas.drawBitmap(bitmap, null, destRect, Paint(Paint.FILTER_BITMAP_FLAG))
+                        pdfDocument.finishPage(page)
+                        writtenPages++
+                    } finally {
+                        bitmap.recycle()
+                    }
+                }
+            }
+            if (writtenPages > 0) {
+                FileOutputStream(outFile).use { fos ->
+                    pdfDocument.writeTo(fos)
+                }
+            }
+        } finally {
+            pdfDocument.close()
+        }
+        return writtenPages
     }
 
     /**
@@ -374,6 +443,29 @@ object DocumentFormatEngine {
         }
     }
 
+    fun exportImagePathsToPptx(
+        title: String,
+        imagePaths: List<String>,
+        fallbackText: String,
+        outFile: File,
+        maxDimension: Int = 2000
+    ) {
+        val validPaths = imagePaths.filter { File(it).exists() }
+        if (validPaths.isEmpty()) {
+            exportToPptx(title, emptyList(), fallbackText, outFile)
+            return
+        }
+        exportToPptxInternal(
+            title = title,
+            slideCount = validPaths.size,
+            fallbackText = fallbackText,
+            outFile = outFile
+        ) { idx ->
+            val bmp = ImageProcessingEngine.decodeSampledBitmap(validPaths[idx], maxDimension)
+            bmp to true
+        }
+    }
+
     /**
      * Creates a valid OpenXML PowerPoint (.pptx) presentation from document page bitmaps and/or text.
      */
@@ -383,17 +475,31 @@ object DocumentFormatEngine {
         fallbackText: String,
         outFile: File
     ) {
+        exportToPptxInternal(
+            title = title,
+            slideCount = pageBitmaps.size,
+            fallbackText = fallbackText,
+            outFile = outFile
+        ) { idx ->
+            pageBitmaps[idx] to false
+        }
+    }
+
+    private fun exportToPptxInternal(
+        title: String,
+        slideCount: Int,
+        fallbackText: String,
+        outFile: File,
+        bitmapProvider: (Int) -> Pair<Bitmap?, Boolean>
+    ) {
         outFile.parentFile?.mkdirs()
         val slideWidthEmu = 12192000L
         val slideHeightEmu = 6858000L
 
-        val slideSources: List<Bitmap?> = if (pageBitmaps.isNotEmpty()) {
-            pageBitmaps
-        } else {
-            listOf(null)
-        }
+        val effectiveSlideCount = max(1, slideCount)
+        val hasImageSlides = slideCount > 0
 
-        val slideOverrides = slideSources.indices.joinToString("") { idx ->
+        val slideOverrides = (0 until effectiveSlideCount).joinToString("") { idx ->
             """<Override PartName="/ppt/slides/slide${idx + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>"""
         }
 
@@ -414,7 +520,7 @@ object DocumentFormatEngine {
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
 </Relationships>"""
 
-        val presRelsEntries = slideSources.indices.joinToString("") { idx ->
+        val presRelsEntries = (0 until effectiveSlideCount).joinToString("") { idx ->
             """<Relationship Id="rId${idx + 3}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${idx + 1}.xml"/>"""
         }
         val presentationRels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -424,7 +530,7 @@ object DocumentFormatEngine {
   $presRelsEntries
 </Relationships>"""
 
-        val sldIdEntries = slideSources.indices.joinToString("") { idx ->
+        val sldIdEntries = (0 until effectiveSlideCount).joinToString("") { idx ->
             """<p:sldId id="${256 + idx}" r:id="rId${idx + 3}"/>"""
         }
         val presentationXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -505,36 +611,38 @@ object DocumentFormatEngine {
             putTextEntry("ppt/slideLayouts/_rels/slideLayout1.xml.rels", slideLayoutRels)
             putTextEntry("ppt/theme/theme1.xml", themeXml)
 
-            slideSources.forEachIndexed { idx, bmp ->
+            for (idx in 0 until effectiveSlideCount) {
                 val slideNum = idx + 1
-                if (bmp != null) {
-                    val imgBytes = ByteArrayOutputStream().apply {
-                        bmp.compress(Bitmap.CompressFormat.JPEG, 90, this)
-                    }.toByteArray()
-                    zos.putNextEntry(ZipEntry("ppt/media/image$slideNum.jpg"))
-                    zos.write(imgBytes)
-                    zos.closeEntry()
+                val (bmp, shouldRecycle) = if (hasImageSlides) bitmapProvider(idx) else (null to false)
+                try {
+                    if (bmp != null) {
+                        val imgBytes = ByteArrayOutputStream().apply {
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 92, this)
+                        }.toByteArray()
+                        zos.putNextEntry(ZipEntry("ppt/media/image$slideNum.jpg"))
+                        zos.write(imgBytes)
+                        zos.closeEntry()
 
-                    val aspect = bmp.width.toDouble() / max(1, bmp.height).toDouble()
-                    val slideAspect = slideWidthEmu.toDouble() / slideHeightEmu.toDouble()
-                    val (cx, cy) = if (aspect > slideAspect) {
-                        val w = slideWidthEmu - 457200L
-                        val h = (w / aspect).toLong().coerceAtMost(slideHeightEmu - 457200L)
-                        w to h
-                    } else {
-                        val h = slideHeightEmu - 457200L
-                        val w = (h * aspect).toLong().coerceAtMost(slideWidthEmu - 457200L)
-                        w to h
-                    }
-                    val offX = (slideWidthEmu - cx) / 2L
-                    val offY = (slideHeightEmu - cy) / 2L
+                        val aspect = bmp.width.toDouble() / max(1, bmp.height).toDouble()
+                        val slideAspect = slideWidthEmu.toDouble() / slideHeightEmu.toDouble()
+                        val (cx, cy) = if (aspect > slideAspect) {
+                            val w = slideWidthEmu - 457200L
+                            val h = (w / aspect).toLong().coerceAtMost(slideHeightEmu - 457200L)
+                            w to h
+                        } else {
+                            val h = slideHeightEmu - 457200L
+                            val w = (h * aspect).toLong().coerceAtMost(slideWidthEmu - 457200L)
+                            w to h
+                        }
+                        val offX = (slideWidthEmu - cx) / 2L
+                        val offY = (slideHeightEmu - cy) / 2L
 
-                    val slideRels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                        val slideRels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image$slideNum.jpg"/>
 </Relationships>"""
-                    val slideXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                        val slideXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:cSld>
     <p:spTree>
@@ -551,17 +659,17 @@ object DocumentFormatEngine {
     </p:spTree>
   </p:cSld>
 </p:sld>"""
-                    putTextEntry("ppt/slides/_rels/slide$slideNum.xml.rels", slideRels)
-                    putTextEntry("ppt/slides/slide$slideNum.xml", slideXml)
-                } else {
-                    val slideRels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                        putTextEntry("ppt/slides/_rels/slide$slideNum.xml.rels", slideRels)
+                        putTextEntry("ppt/slides/slide$slideNum.xml", slideXml)
+                    } else {
+                        val slideRels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
 </Relationships>"""
-                    val textParagraphs = (listOf(title) + fallbackText.lines().take(24)).joinToString("") { line ->
-                        "<a:p><a:r><a:t>${escapeXml(line)}</a:t></a:r></a:p>"
-                    }
-                    val slideXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+                        val textParagraphs = (listOf(title) + fallbackText.lines().take(24)).joinToString("") { line ->
+                            "<a:p><a:r><a:t>${escapeXml(line)}</a:t></a:r></a:p>"
+                        }
+                        val slideXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:cSld>
     <p:spTree>
@@ -578,8 +686,13 @@ object DocumentFormatEngine {
     </p:spTree>
   </p:cSld>
 </p:sld>"""
-                    putTextEntry("ppt/slides/_rels/slide$slideNum.xml.rels", slideRels)
-                    putTextEntry("ppt/slides/slide$slideNum.xml", slideXml)
+                        putTextEntry("ppt/slides/_rels/slide$slideNum.xml.rels", slideRels)
+                        putTextEntry("ppt/slides/slide$slideNum.xml", slideXml)
+                    }
+                } finally {
+                    if (shouldRecycle) {
+                        bmp?.recycle()
+                    }
                 }
             }
         }

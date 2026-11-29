@@ -8,6 +8,7 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
+import android.media.ExifInterface
 import androidx.compose.ui.geometry.Offset
 import com.example.data.local.ScanFilter
 import java.io.File
@@ -16,6 +17,70 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+
+data class ExifOrientationTransform(
+    val rotationDegrees: Int,
+    val flipHorizontal: Boolean,
+    val swapsDimensions: Boolean
+) {
+    val isIdentity: Boolean
+        get() = rotationDegrees == 0 && !flipHorizontal
+
+    companion object {
+        const val EXIF_UNDEFINED = 0
+        const val EXIF_NORMAL = 1
+        const val EXIF_FLIP_HORIZONTAL = 2
+        const val EXIF_ROTATE_180 = 3
+        const val EXIF_FLIP_VERTICAL = 4
+        const val EXIF_TRANSPOSE = 5
+        const val EXIF_ROTATE_90 = 6
+        const val EXIF_TRANSVERSE = 7
+        const val EXIF_ROTATE_270 = 8
+
+        fun fromExifCode(orientation: Int): ExifOrientationTransform = when (orientation) {
+            EXIF_FLIP_HORIZONTAL -> ExifOrientationTransform(
+                rotationDegrees = 0,
+                flipHorizontal = true,
+                swapsDimensions = false
+            )
+            EXIF_ROTATE_180 -> ExifOrientationTransform(
+                rotationDegrees = 180,
+                flipHorizontal = false,
+                swapsDimensions = false
+            )
+            EXIF_FLIP_VERTICAL -> ExifOrientationTransform(
+                rotationDegrees = 180,
+                flipHorizontal = true,
+                swapsDimensions = false
+            )
+            EXIF_TRANSPOSE -> ExifOrientationTransform(
+                rotationDegrees = 90,
+                flipHorizontal = true,
+                swapsDimensions = true
+            )
+            EXIF_ROTATE_90 -> ExifOrientationTransform(
+                rotationDegrees = 90,
+                flipHorizontal = false,
+                swapsDimensions = true
+            )
+            EXIF_TRANSVERSE -> ExifOrientationTransform(
+                rotationDegrees = 270,
+                flipHorizontal = true,
+                swapsDimensions = true
+            )
+            EXIF_ROTATE_270 -> ExifOrientationTransform(
+                rotationDegrees = 270,
+                flipHorizontal = false,
+                swapsDimensions = true
+            )
+            else -> ExifOrientationTransform(
+                rotationDegrees = 0,
+                flipHorizontal = false,
+                swapsDimensions = false
+            )
+        }
+    }
+}
 
 data class DocumentQuad(
     val topLeft: Offset = Offset(0.08f, 0.08f),
@@ -256,8 +321,8 @@ object ImageProcessingEngine {
         val leftH = hypot((blX - tlX).toDouble(), (blY - tlY).toDouble()).toFloat()
         val rightH = hypot((brX - trX).toDouble(), (brY - trY).toDouble()).toFloat()
 
-        val targetW = max(120, max(topW, bottomW).toInt()).coerceAtMost(2200)
-        val targetH = max(120, max(leftH, rightH).toInt()).coerceAtMost(3000)
+        val targetW = max(120, max(topW, bottomW).toInt()).coerceAtMost(2800)
+        val targetH = max(120, max(leftH, rightH).toInt()).coerceAtMost(3800)
 
         val srcPoints = floatArrayOf(tlX, tlY, trX, trY, brX, brY, blX, blY)
         val dstPoints = floatArrayOf(
@@ -280,7 +345,7 @@ object ImageProcessingEngine {
 
     fun applyDocumentFilter(source: Bitmap, filter: ScanFilter): Bitmap {
         return when (filter) {
-            ScanFilter.ORIGINAL -> source.copy(Bitmap.Config.ARGB_8888, false)
+            ScanFilter.ORIGINAL -> source
             ScanFilter.MAGIC_COLOR -> applyColorMatrix(
                 source,
                 contrast = 1.32f,
@@ -361,8 +426,77 @@ object ImageProcessingEngine {
     }
 
     fun rotateBitmap(source: Bitmap, degrees: Float): Bitmap {
-        if (degrees % 360f == 0f) return source
-        val matrix = Matrix().apply { postRotate(degrees) }
+        val normalized = ((degrees % 360f) + 360f) % 360f
+        if (normalized == 0f) return source
+        val matrix = Matrix().apply { postRotate(normalized) }
+        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+    }
+
+    fun orientedDimensions(width: Int, height: Int, exifOrientation: Int): Pair<Int, Int> {
+        val transform = ExifOrientationTransform.fromExifCode(exifOrientation)
+        return if (transform.swapsDimensions) height to width else width to height
+    }
+
+    fun shouldCopySourceWithoutReencoding(exifOrientation: Int): Boolean =
+        ExifOrientationTransform.fromExifCode(exifOrientation).isIdentity
+
+    fun calculateInSampleSize(
+        width: Int,
+        height: Int,
+        targetMaxDimension: Int,
+        hardMaxDimension: Int = 4096,
+        maxPixels: Long = 16_000_000L
+    ): Int {
+        val safeW = max(1, width)
+        val safeH = max(1, height)
+        val maxSide = max(safeW, safeH)
+        val safeTarget = max(1, targetMaxDimension)
+        val safeHard = max(safeTarget, hardMaxDimension)
+
+        var inSample = 1
+        while (maxSide / inSample > safeHard) {
+            inSample *= 2
+        }
+        while ((safeW.toLong() / inSample) * (safeH.toLong() / inSample) > maxPixels) {
+            inSample *= 2
+        }
+        while ((maxSide / (inSample * 2)) >= safeTarget) {
+            inSample *= 2
+        }
+        return inSample
+    }
+
+    fun readExifOrientation(path: String): Int {
+        if (path.isBlank()) return ExifOrientationTransform.EXIF_UNDEFINED
+        return runCatching {
+            ExifInterface(path).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_UNDEFINED
+            )
+        }.getOrDefault(ExifOrientationTransform.EXIF_UNDEFINED)
+    }
+
+    fun readOrientedDimensions(path: String): Pair<Int, Int> {
+        val file = File(path)
+        if (!file.exists()) return 0 to 0
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, opts)
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) return 0 to 0
+        val exif = readExifOrientation(path)
+        return orientedDimensions(opts.outWidth, opts.outHeight, exif)
+    }
+
+    fun applyExifOrientation(source: Bitmap, exifOrientation: Int): Bitmap {
+        val transform = ExifOrientationTransform.fromExifCode(exifOrientation)
+        if (transform.isIdentity) return source
+        val matrix = Matrix().apply {
+            if (transform.rotationDegrees != 0) {
+                postRotate(transform.rotationDegrees.toFloat())
+            }
+            if (transform.flipHorizontal) {
+                postScale(-1f, 1f)
+            }
+        }
         return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
 
@@ -398,27 +532,54 @@ object ImageProcessingEngine {
         return out
     }
 
-    fun decodeSampledBitmap(path: String, maxDimension: Int = 1800): Bitmap? {
+    fun decodeSampledBitmap(
+        path: String,
+        maxDimension: Int = 2400,
+        normalizeExif: Boolean = true
+    ): Bitmap? {
         val file = File(path)
         if (!file.exists()) return null
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(path, opts)
-        val maxSide = max(opts.outWidth, opts.outHeight)
-        var inSample = 1
-        while (maxSide / inSample > maxDimension) {
-            inSample *= 2
-        }
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+
+        val inSample = calculateInSampleSize(
+            width = opts.outWidth,
+            height = opts.outHeight,
+            targetMaxDimension = maxDimension
+        )
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = inSample
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        return BitmapFactory.decodeFile(path, decodeOpts)
+        val decoded = BitmapFactory.decodeFile(path, decodeOpts) ?: return null
+        if (!normalizeExif) return decoded
+
+        val exif = readExifOrientation(path)
+        val oriented = applyExifOrientation(decoded, exif)
+        if (oriented !== decoded) {
+            decoded.recycle()
+        }
+        return oriented
+    }
+
+    fun saveBitmap(
+        bitmap: Bitmap,
+        file: File,
+        preferPng: Boolean = false,
+        quality: Int = 95
+    ) {
+        file.parentFile?.mkdirs()
+        FileOutputStream(file).use { out ->
+            if (preferPng) {
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            } else {
+                bitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(1, 100), out)
+            }
+        }
     }
 
     fun saveBitmapAsJpeg(bitmap: Bitmap, file: File, quality: Int = 92) {
-        file.parentFile?.mkdirs()
-        FileOutputStream(file).use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
-        }
+        saveBitmap(bitmap, file, preferPng = false, quality = quality)
     }
 }

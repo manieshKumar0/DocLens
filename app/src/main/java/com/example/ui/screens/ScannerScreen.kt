@@ -605,13 +605,8 @@ private fun BatchReviewStudio(
     var editableQuad by remember(currentPage.id, currentPage.quad) { mutableStateOf(currentPage.quad) }
     var previewSize by remember { mutableStateOf(IntSize(1, 1)) }
     val originalImageSize = remember(currentPage.originalPath) {
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(currentPage.originalPath, opts)
-        if (opts.outWidth > 0 && opts.outHeight > 0) {
-            IntSize(opts.outWidth, opts.outHeight)
-        } else {
-            IntSize(1, 1)
-        }
+        val (w, h) = ImageProcessingEngine.readOrientedDimensions(currentPage.originalPath)
+        if (w > 0 && h > 0) IntSize(w, h) else IntSize(1, 1)
     }
     val fittedRect = remember(previewSize, originalImageSize) {
         ImageProcessingEngine.computeFittedImageRect(

@@ -107,75 +107,140 @@ class DocumentRepository(
     ): BatchDraftPage =
         withContext(Dispatchers.IO) {
             val pageId = UUID.randomUUID().toString().replace("-", "").take(16)
-            val rawBmp = ImageProcessingEngine.decodeSampledBitmap(sourceFile.absolutePath, 1800)
-                ?: throw IllegalStateException("Unable to decode captured image.")
-
-            val origFile = File(vaultDir, "draft_orig_$pageId.jpg")
-            ImageProcessingEngine.saveBitmapAsJpeg(rawBmp, origFile, 92)
-
-            val detectedQuad = if (autoEdgeDetection) {
-                ImageProcessingEngine.detectDocumentCorners(rawBmp)
-            } else {
-                DocumentQuad.FULL_FRAME
-            }
-            val hasValidAutoQuad = autoEdgeDetection &&
-                detectedQuad.confidence > 0.30f &&
-                !detectedQuad.isFullFrame()
-            val initialQuad = if (hasValidAutoQuad) detectedQuad else DocumentQuad.FULL_FRAME
-            val cropSource = if (hasValidAutoQuad) {
-                DraftCropSource.AUTO_DETECTED
-            } else {
-                DraftCropSource.FULL_FRAME
-            }
-
-            val previewSource = if (hasValidAutoQuad) {
-                ImageProcessingEngine.warpPerspective(rawBmp, initialQuad)
-            } else {
-                rawBmp
-            }
-            val processed = ImageProcessingEngine.applyDocumentFilter(previewSource, defaultFilter)
+            val ext = detectImageExtension(sourceFile)
+            val preferPng = ext == "png"
+            val origFile = File(vaultDir, "draft_orig_$pageId.$ext")
             val prevFile = File(vaultDir, "draft_prev_$pageId.jpg")
-            ImageProcessingEngine.saveBitmapAsJpeg(processed, prevFile, 88)
+            val exifOrientation = ImageProcessingEngine.readExifOrientation(sourceFile.absolutePath)
 
-            if (processed != previewSource) processed.recycle()
-            if (previewSource != rawBmp) previewSource.recycle()
-            rawBmp.recycle()
+            var previewWorkBmp: Bitmap? = null
+            var previewSource: Bitmap? = null
+            var processed: Bitmap? = null
+            try {
+                val workBmp: Bitmap = if (ImageProcessingEngine.shouldCopySourceWithoutReencoding(exifOrientation)) {
+                    copyFileSafely(sourceFile, origFile)
+                    val preview = ImageProcessingEngine.decodeSampledBitmap(
+                        path = origFile.absolutePath,
+                        maxDimension = 1400,
+                        normalizeExif = false
+                    ) ?: throw IllegalStateException("Unable to decode captured image.")
+                    previewWorkBmp = preview
+                    preview
+                } else {
+                    val decoded = ImageProcessingEngine.decodeSampledBitmap(
+                        path = sourceFile.absolutePath,
+                        maxDimension = 4096,
+                        normalizeExif = false
+                    ) ?: throw IllegalStateException("Unable to decode captured image.")
+                    val upright = try {
+                        ImageProcessingEngine.applyExifOrientation(decoded, exifOrientation)
+                    } catch (e: Exception) {
+                        decoded.recycle()
+                        throw e
+                    }
+                    if (upright !== decoded) decoded.recycle()
+                    try {
+                        ImageProcessingEngine.saveBitmap(
+                            bitmap = upright,
+                            file = origFile,
+                            preferPng = preferPng,
+                            quality = 95
+                        )
+                        val preview = if (maxOf(upright.width, upright.height) <= 1400) {
+                            upright
+                        } else {
+                            upright.recycle()
+                            ImageProcessingEngine.decodeSampledBitmap(
+                                path = origFile.absolutePath,
+                                maxDimension = 1400,
+                                normalizeExif = false
+                            ) ?: throw IllegalStateException("Unable to prepare image preview.")
+                        }
+                        previewWorkBmp = preview
+                        preview
+                    } catch (e: Exception) {
+                        if (!upright.isRecycled) upright.recycle()
+                        throw e
+                    }
+                }
+                val detectedQuad = if (autoEdgeDetection) {
+                    ImageProcessingEngine.detectDocumentCorners(workBmp)
+                } else {
+                    DocumentQuad.FULL_FRAME
+                }
+                val hasValidAutoQuad = autoEdgeDetection &&
+                    detectedQuad.confidence > 0.30f &&
+                    !detectedQuad.isFullFrame()
+                val initialQuad = if (hasValidAutoQuad) detectedQuad else DocumentQuad.FULL_FRAME
+                val cropSource = if (hasValidAutoQuad) {
+                    DraftCropSource.AUTO_DETECTED
+                } else {
+                    DraftCropSource.FULL_FRAME
+                }
 
-            BatchDraftPage(
-                id = pageId,
-                originalPath = origFile.absolutePath,
-                previewPath = prevFile.absolutePath,
-                quad = initialQuad,
-                cropSource = cropSource,
-                filter = defaultFilter
-            )
+                previewSource = if (hasValidAutoQuad) {
+                    ImageProcessingEngine.warpPerspective(workBmp, initialQuad)
+                } else {
+                    workBmp
+                }
+                processed = ImageProcessingEngine.applyDocumentFilter(previewSource, defaultFilter)
+                ImageProcessingEngine.saveBitmapAsJpeg(processed, prevFile, 88)
+
+                BatchDraftPage(
+                    id = pageId,
+                    originalPath = origFile.absolutePath,
+                    previewPath = prevFile.absolutePath,
+                    quad = initialQuad,
+                    cropSource = cropSource,
+                    filter = defaultFilter
+                )
+            } catch (e: Exception) {
+                origFile.delete()
+                prevFile.delete()
+                throw e
+            } finally {
+                if (processed != null && processed !== previewSource) processed.recycle()
+                if (previewSource != null && previewSource !== previewWorkBmp) previewSource.recycle()
+                previewWorkBmp?.recycle()
+            }
         }
 
     suspend fun reprocessDraftPage(
         draft: BatchDraftPage,
         applyPerspectiveWarp: Boolean
     ): BatchDraftPage = withContext(Dispatchers.IO) {
-        val rawBmp = ImageProcessingEngine.decodeSampledBitmap(draft.originalPath, 1800)
-            ?: return@withContext draft
-        val warped = if (applyPerspectiveWarp) {
-            ImageProcessingEngine.warpPerspective(rawBmp, draft.quad)
-        } else {
-            rawBmp
-        }
-        val rotated = ImageProcessingEngine.rotateBitmap(warped, draft.rotationDegrees.toFloat())
-        val filtered = ImageProcessingEngine.applyDocumentFilter(rotated, draft.filter)
+        val rawBmp = ImageProcessingEngine.decodeSampledBitmap(
+            path = draft.originalPath,
+            maxDimension = 1400,
+            normalizeExif = true
+        ) ?: return@withContext draft
 
         val prevFile = File(vaultDir, "draft_prev_${draft.id}_v${System.nanoTime()}.jpg")
-        ImageProcessingEngine.saveBitmapAsJpeg(filtered, prevFile, 90)
-
-        if (filtered != rotated) filtered.recycle()
-        if (rotated != warped) rotated.recycle()
-        if (warped != rawBmp) warped.recycle()
-        rawBmp.recycle()
+        var warped: Bitmap? = null
+        var rotated: Bitmap? = null
+        var filtered: Bitmap? = null
+        try {
+            warped = if (applyPerspectiveWarp) {
+                ImageProcessingEngine.warpPerspective(rawBmp, draft.quad)
+            } else {
+                rawBmp
+            }
+            rotated = ImageProcessingEngine.rotateBitmap(warped, draft.rotationDegrees.toFloat())
+            filtered = ImageProcessingEngine.applyDocumentFilter(rotated, draft.filter)
+            ImageProcessingEngine.saveBitmapAsJpeg(filtered, prevFile, 90)
+        } catch (e: Exception) {
+            prevFile.delete()
+            throw e
+        } finally {
+            if (filtered != null && filtered !== rotated) filtered.recycle()
+            if (rotated != null && rotated !== warped) rotated.recycle()
+            if (warped != null && warped !== rawBmp) warped.recycle()
+            rawBmp.recycle()
+        }
 
         val oldPreview = draft.previewPath
         if (oldPreview != draft.originalPath && oldPreview != prevFile.absolutePath) {
-            File(oldPreview).delete()
+            File(oldPreview).takeIf { isDraftTempFileName(it.name) }?.delete()
         }
 
         draft.copy(previewPath = prevFile.absolutePath)
@@ -191,40 +256,87 @@ class DocumentRepository(
         val docId = "doc_${UUID.randomUUID().toString().replace("-", "").take(16)}"
         val docDir = File(vaultDir, docId).apply { mkdirs() }
         val pageEntities = mutableListOf<DocumentPageEntity>()
-        val bitmapsForPdf = mutableListOf<Bitmap>()
+        val pageImagePaths = mutableListOf<String>()
         val combinedOcr = StringBuilder()
 
-        drafts.forEachIndexed { idx, draft ->
-            onProgress(idx + 1, drafts.size)
-            val rawBmp = ImageProcessingEngine.decodeSampledBitmap(draft.originalPath, 1800)
-            if (rawBmp != null) {
-                val origDest = File(docDir, "orig_${idx + 1}.jpg")
-                ImageProcessingEngine.saveBitmapAsJpeg(rawBmp, origDest, 92)
+        try {
+            drafts.forEachIndexed { idx, draft ->
+                onProgress(idx + 1, drafts.size)
+                val origSource = File(draft.originalPath)
+                if (!origSource.exists()) return@forEachIndexed
 
-                val warped = if (draft.shouldApplyPerspectiveWarp(autoEdgeDetection)) {
-                    ImageProcessingEngine.warpPerspective(rawBmp, draft.quad)
+                val origExt = detectImageExtension(origSource)
+                val origDest = File(docDir, "orig_${idx + 1}.$origExt")
+                copyFileSafely(origSource, origDest)
+
+                val applyWarp = draft.shouldApplyPerspectiveWarp(autoEdgeDetection)
+                val needsTransform = needsPixelReprocessing(
+                    applyPerspectiveWarp = applyWarp,
+                    rotationDegrees = draft.rotationDegrees,
+                    filter = draft.filter
+                )
+                val preservePng = origExt == "png" && draft.filter == ScanFilter.ORIGINAL
+                val pageExt = if (preservePng) "png" else "jpg"
+                val pageDest = File(docDir, "page_${idx + 1}.$pageExt")
+
+                val pageOcrText: String
+                if (!needsTransform) {
+                    copyFileSafely(origDest, pageDest)
+                    val ocrBmp = ImageProcessingEngine.decodeSampledBitmap(
+                        path = pageDest.absolutePath,
+                        maxDimension = 2200,
+                        normalizeExif = true
+                    )
+                    pageOcrText = if (ocrBmp != null) {
+                        try {
+                            ocrEngine.extractTextOffline(ocrBmp).fullText
+                        } finally {
+                            ocrBmp.recycle()
+                        }
+                    } else {
+                        ""
+                    }
                 } else {
-                    rawBmp
+                    val rawBmp = ImageProcessingEngine.decodeSampledBitmap(
+                        path = origDest.absolutePath,
+                        maxDimension = 3000,
+                        normalizeExif = true
+                    ) ?: return@forEachIndexed
+
+                    var warped: Bitmap? = null
+                    var rotated: Bitmap? = null
+                    var filtered: Bitmap? = null
+                    pageOcrText = try {
+                        warped = if (applyWarp) {
+                            ImageProcessingEngine.warpPerspective(rawBmp, draft.quad)
+                        } else {
+                            rawBmp
+                        }
+                        rotated = ImageProcessingEngine.rotateBitmap(warped, draft.rotationDegrees.toFloat())
+                        filtered = ImageProcessingEngine.applyDocumentFilter(rotated, draft.filter)
+                        ImageProcessingEngine.saveBitmap(
+                            bitmap = filtered,
+                            file = pageDest,
+                            preferPng = preservePng,
+                            quality = 95
+                        )
+                        ocrEngine.extractTextOffline(filtered).fullText
+                    } finally {
+                        if (filtered != null && filtered !== rotated) filtered.recycle()
+                        if (rotated != null && rotated !== warped) rotated.recycle()
+                        if (warped != null && warped !== rawBmp) warped.recycle()
+                        rawBmp.recycle()
+                    }
                 }
-                val rotated = ImageProcessingEngine.rotateBitmap(warped, draft.rotationDegrees.toFloat())
-                val filtered = ImageProcessingEngine.applyDocumentFilter(rotated, draft.filter)
 
-                val pageDest = File(docDir, "page_${idx + 1}.jpg")
-                ImageProcessingEngine.saveBitmapAsJpeg(filtered, pageDest, 92)
-
-                val ocrResult = ocrEngine.extractTextOffline(filtered)
-                if (ocrResult.fullText.isNotBlank()) {
+                if (pageOcrText.isNotBlank()) {
                     if (drafts.size > 1) {
                         combinedOcr.append("--- Page ${idx + 1} ---\n")
                     }
-                    combinedOcr.append(ocrResult.fullText).append("\n\n")
+                    combinedOcr.append(pageOcrText).append("\n\n")
                 }
 
-                bitmapsForPdf.add(filtered)
-                if (rotated != warped) rotated.recycle()
-                if (warped != rawBmp) warped.recycle()
-                rawBmp.recycle()
-
+                pageImagePaths.add(pageDest.absolutePath)
                 pageEntities.add(
                     DocumentPageEntity(
                         id = "${docId}_p${idx + 1}",
@@ -234,41 +346,43 @@ class DocumentRepository(
                         originalImagePath = origDest.absolutePath,
                         baseImagePath = pageDest.absolutePath,
                         filterMode = draft.filter.name,
-                        extractedText = ocrResult.fullText,
+                        extractedText = pageOcrText,
                         rotationDegrees = draft.rotationDegrees
                     )
                 )
             }
+
+            val pdfOut = File(docDir, "${title.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.pdf")
+            if (pageImagePaths.isNotEmpty()) {
+                DocumentFormatEngine.exportImagePathsToPdf(pageImagePaths, pdfOut, maxDimension = 2400)
+            }
+
+            val now = System.currentTimeMillis()
+            val totalBytes = pdfOut.length().takeIf { it > 0L }
+                ?: pageEntities.sumOf { File(it.imagePath).length() }
+
+            val entity = DocumentEntity(
+                id = docId,
+                title = title.trim().ifBlank { "Scan ${pageEntities.size}p" },
+                docType = DocType.SCAN.name,
+                folderTag = folderTag.ifBlank { "Scans" },
+                pageCount = pageEntities.size,
+                ocrText = combinedOcr.toString().trim(),
+                sourceFilePath = if (pdfOut.exists()) pdfOut.absolutePath else "",
+                thumbnailPath = pageEntities.firstOrNull()?.imagePath.orEmpty(),
+                byteSize = totalBytes,
+                syncStatus = SyncStatus.PENDING_SYNC.name,
+                createdAt = now,
+                updatedAt = now
+            )
+
+            dao.insertDocument(entity)
+            dao.insertPages(pageEntities)
+            entity
+        } catch (e: Exception) {
+            docDir.deleteRecursively()
+            throw e
         }
-
-        val pdfOut = File(docDir, "${title.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.pdf")
-        if (bitmapsForPdf.isNotEmpty()) {
-            DocumentFormatEngine.exportBitmapsToPdf(bitmapsForPdf, pdfOut)
-            bitmapsForPdf.forEach { it.recycle() }
-        }
-
-        val now = System.currentTimeMillis()
-        val totalBytes = pdfOut.length().takeIf { it > 0L }
-            ?: pageEntities.sumOf { File(it.imagePath).length() }
-
-        val entity = DocumentEntity(
-            id = docId,
-            title = title.trim().ifBlank { "Scan ${pageEntities.size}p" },
-            docType = DocType.SCAN.name,
-            folderTag = folderTag.ifBlank { "Scans" },
-            pageCount = pageEntities.size,
-            ocrText = combinedOcr.toString().trim(),
-            sourceFilePath = if (pdfOut.exists()) pdfOut.absolutePath else "",
-            thumbnailPath = pageEntities.firstOrNull()?.imagePath.orEmpty(),
-            byteSize = totalBytes,
-            syncStatus = SyncStatus.PENDING_SYNC.name,
-            createdAt = now,
-            updatedAt = now
-        )
-
-        dao.insertDocument(entity)
-        dao.insertPages(pageEntities)
-        entity
     }
 
     suspend fun importExternalUris(
@@ -278,78 +392,215 @@ class DocumentRepository(
         val importedDocs = mutableListOf<DocumentEntity>()
         uris.forEachIndexed { uriIdx, uri ->
             onProgress(uriIdx + 1, uris.size)
-            val imported = DocumentFormatEngine.importDocument(context, uri, ocrEngine)
+            val fileName = DocumentFormatEngine.resolveDisplayName(context, uri)
+            val mime = context.contentResolver.getType(uri)
+            val docType = DocumentFormatEngine.detectDocType(fileName, mime)
+            val cleanTitle = fileName.substringBeforeLast('.').ifBlank { fileName }
+
             val docId = "doc_${UUID.randomUUID().toString().replace("-", "").take(16)}"
             val docDir = File(vaultDir, docId).apply { mkdirs() }
-
             val pageEntities = mutableListOf<DocumentPageEntity>()
-            val ocrBuilder = StringBuilder(imported.extractedText)
 
-            imported.pageBitmaps.forEachIndexed { pageIdx, bmp ->
-                val pageFile = File(docDir, "page_${pageIdx + 1}.jpg")
-                ImageProcessingEngine.saveBitmapAsJpeg(bmp, pageFile, 90)
+            try {
+                when {
+                    docType == DocType.PDF -> {
+                        val pdfDest = File(docDir, "document.pdf")
+                        val byteSize = context.contentResolver.openInputStream(uri)?.use { input ->
+                            FileOutputStream(pdfDest).use { output -> input.copyTo(output) }
+                        } ?: 0L
 
-                var pageText = ""
-                if (imported.docType == DocType.PDF || imported.docType.isImageType()) {
-                    val ocr = ocrEngine.extractTextOffline(bmp)
-                    pageText = ocr.fullText
-                    if (pageText.isNotBlank()) {
-                        if (imported.pageBitmaps.size > 1) {
-                            ocrBuilder.append("--- Page ${pageIdx + 1} ---\n")
+                        val ocrBuilder = StringBuilder()
+                        val pageCount = DocumentFormatEngine.renderPdfPagesSequentially(pdfDest, maxPages = 25) { pageIdx, bmp ->
+                            val pageFile = File(docDir, "page_${pageIdx + 1}.jpg")
+                            ImageProcessingEngine.saveBitmapAsJpeg(bmp, pageFile, 92)
+                            val pageText = ocrEngine.extractTextOffline(bmp).fullText
+                            if (pageText.isNotBlank()) {
+                                ocrBuilder.append("--- Page ${pageIdx + 1} ---\n")
+                                ocrBuilder.append(pageText).append("\n\n")
+                            }
+                            pageEntities.add(
+                                DocumentPageEntity(
+                                    id = "${docId}_p${pageIdx + 1}",
+                                    documentId = docId,
+                                    pageIndex = pageIdx,
+                                    imagePath = pageFile.absolutePath,
+                                    originalImagePath = pageFile.absolutePath,
+                                    baseImagePath = pageFile.absolutePath,
+                                    filterMode = ScanFilter.ORIGINAL.name,
+                                    extractedText = pageText
+                                )
+                            )
                         }
-                        ocrBuilder.append(pageText).append("\n\n")
+
+                        val now = System.currentTimeMillis()
+                        val entity = DocumentEntity(
+                            id = docId,
+                            title = cleanTitle.take(180),
+                            docType = DocType.PDF.name,
+                            folderTag = DocType.PDF.label,
+                            pageCount = pageCount.coerceAtLeast(1),
+                            ocrText = ocrBuilder.toString().trim(),
+                            sourceFilePath = pdfDest.absolutePath,
+                            thumbnailPath = pageEntities.firstOrNull()?.imagePath.orEmpty(),
+                            byteSize = byteSize.takeIf { it > 0L } ?: pdfDest.length(),
+                            syncStatus = SyncStatus.PENDING_SYNC.name,
+                            createdAt = now,
+                            updatedAt = now
+                        )
+                        dao.insertDocument(entity)
+                        dao.insertPages(pageEntities)
+                        importedDocs.add(entity)
+                    }
+
+                    docType.isImageType() -> {
+                        val tempImg = File(
+                            context.cacheDir,
+                            "import_img_${System.currentTimeMillis()}_${fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")}"
+                        )
+                        val byteSize = try {
+                            val copiedBytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                                FileOutputStream(tempImg).use { output -> input.copyTo(output) }
+                            } ?: 0L
+
+                            val ext = detectImageExtension(tempImg)
+                            val pageFile = File(docDir, "page_1.$ext")
+                            val exifOrientation = ImageProcessingEngine.readExifOrientation(tempImg.absolutePath)
+                            if (ImageProcessingEngine.shouldCopySourceWithoutReencoding(exifOrientation)) {
+                                copyFileSafely(tempImg, pageFile)
+                            } else {
+                                val decoded = ImageProcessingEngine.decodeSampledBitmap(
+                                    path = tempImg.absolutePath,
+                                    maxDimension = 4096,
+                                    normalizeExif = false
+                                )
+                                if (decoded != null) {
+                                    val oriented = ImageProcessingEngine.applyExifOrientation(decoded, exifOrientation)
+                                    if (oriented !== decoded) decoded.recycle()
+                                    try {
+                                        ImageProcessingEngine.saveBitmap(
+                                            bitmap = oriented,
+                                            file = pageFile,
+                                            preferPng = (ext == "png"),
+                                            quality = 95
+                                        )
+                                    } finally {
+                                        oriented.recycle()
+                                    }
+                                }
+                            }
+                            copiedBytes
+                        } finally {
+                            tempImg.delete()
+                        }
+
+                        val ext = detectImageExtension(File(docDir, "page_1.${if (File(docDir, "page_1.png").exists()) "png" else "jpg"}"))
+                        val pageFile = File(docDir, "page_1.$ext")
+                        var pageText = ""
+                        if (pageFile.exists()) {
+                            val ocrBmp = ImageProcessingEngine.decodeSampledBitmap(
+                                path = pageFile.absolutePath,
+                                maxDimension = 2200,
+                                normalizeExif = true
+                            )
+                            if (ocrBmp != null) {
+                                try {
+                                    pageText = ocrEngine.extractTextOffline(ocrBmp).fullText
+                                } finally {
+                                    ocrBmp.recycle()
+                                }
+                            }
+                            pageEntities.add(
+                                DocumentPageEntity(
+                                    id = "${docId}_p1",
+                                    documentId = docId,
+                                    pageIndex = 0,
+                                    imagePath = pageFile.absolutePath,
+                                    originalImagePath = pageFile.absolutePath,
+                                    baseImagePath = pageFile.absolutePath,
+                                    filterMode = ScanFilter.ORIGINAL.name,
+                                    extractedText = pageText
+                                )
+                            )
+                            DocumentFormatEngine.exportImagePathsToPdf(
+                                listOf(pageFile.absolutePath),
+                                File(docDir, "document.pdf"),
+                                maxDimension = 2400
+                            )
+                        }
+
+                        val pdfFile = File(docDir, "document.pdf")
+                        val now = System.currentTimeMillis()
+                        val entity = DocumentEntity(
+                            id = docId,
+                            title = cleanTitle.take(180),
+                            docType = docType.name,
+                            folderTag = docType.label,
+                            pageCount = pageEntities.size.coerceAtLeast(1),
+                            ocrText = pageText.trim(),
+                            sourceFilePath = if (pdfFile.exists()) pdfFile.absolutePath else pageFile.absolutePath,
+                            thumbnailPath = pageEntities.firstOrNull()?.imagePath.orEmpty(),
+                            byteSize = byteSize,
+                            syncStatus = SyncStatus.PENDING_SYNC.name,
+                            createdAt = now,
+                            updatedAt = now
+                        )
+                        dao.insertDocument(entity)
+                        dao.insertPages(pageEntities)
+                        importedDocs.add(entity)
+                    }
+
+                    else -> {
+                        val imported = DocumentFormatEngine.importDocument(context, uri, ocrEngine)
+                        try {
+                            imported.pageBitmaps.forEachIndexed { pageIdx, bmp ->
+                                val pageFile = File(docDir, "page_${pageIdx + 1}.jpg")
+                                ImageProcessingEngine.saveBitmapAsJpeg(bmp, pageFile, 90)
+                                pageEntities.add(
+                                    DocumentPageEntity(
+                                        id = "${docId}_p${pageIdx + 1}",
+                                        documentId = docId,
+                                        pageIndex = pageIdx,
+                                        imagePath = pageFile.absolutePath,
+                                        originalImagePath = pageFile.absolutePath,
+                                        baseImagePath = pageFile.absolutePath,
+                                        filterMode = ScanFilter.ORIGINAL.name,
+                                        extractedText = ""
+                                    )
+                                )
+                            }
+                        } finally {
+                            imported.pageBitmaps.forEach { it.recycle() }
+                        }
+
+                        val sourceOut = File(docDir, "document.${imported.docType.extension}")
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            FileOutputStream(sourceOut).use { output -> input.copyTo(output) }
+                        }
+
+                        val now = System.currentTimeMillis()
+                        val entity = DocumentEntity(
+                            id = docId,
+                            title = imported.title.take(180),
+                            docType = imported.docType.name,
+                            folderTag = imported.docType.label,
+                            pageCount = pageEntities.size.coerceAtLeast(1),
+                            ocrText = imported.extractedText.trim(),
+                            sourceFilePath = sourceOut.absolutePath,
+                            thumbnailPath = pageEntities.firstOrNull()?.imagePath.orEmpty(),
+                            byteSize = imported.byteSize,
+                            syncStatus = SyncStatus.PENDING_SYNC.name,
+                            createdAt = now,
+                            updatedAt = now
+                        )
+                        dao.insertDocument(entity)
+                        dao.insertPages(pageEntities)
+                        importedDocs.add(entity)
                     }
                 }
-
-                pageEntities.add(
-                    DocumentPageEntity(
-                        id = "${docId}_p${pageIdx + 1}",
-                        documentId = docId,
-                        pageIndex = pageIdx,
-                        imagePath = pageFile.absolutePath,
-                        originalImagePath = pageFile.absolutePath,
-                        baseImagePath = pageFile.absolutePath,
-                        filterMode = ScanFilter.ORIGINAL.name,
-                        extractedText = pageText
-                    )
-                )
+            } catch (e: Exception) {
+                docDir.deleteRecursively()
+                throw e
             }
-
-            // Also persist a PDF copy if images were imported
-            val sourceOut = File(docDir, "document.${imported.docType.extension}")
-            if (imported.docType == DocType.PDF || imported.docType.isImageType()) {
-                if (imported.pageBitmaps.isNotEmpty()) {
-                    DocumentFormatEngine.exportBitmapsToPdf(imported.pageBitmaps, File(docDir, "document.pdf"))
-                }
-            } else {
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(sourceOut).use { output -> input.copyTo(output) }
-                }
-            }
-            imported.pageBitmaps.forEach { it.recycle() }
-
-            val now = System.currentTimeMillis()
-            val entity = DocumentEntity(
-                id = docId,
-                title = imported.title.take(180),
-                docType = imported.docType.name,
-                folderTag = imported.docType.label,
-                pageCount = pageEntities.size.coerceAtLeast(1),
-                ocrText = ocrBuilder.toString().trim(),
-                sourceFilePath = if (File(docDir, "document.pdf").exists()) {
-                    File(docDir, "document.pdf").absolutePath
-                } else {
-                    sourceOut.absolutePath
-                },
-                thumbnailPath = pageEntities.firstOrNull()?.imagePath.orEmpty(),
-                byteSize = imported.byteSize,
-                syncStatus = SyncStatus.PENDING_SYNC.name,
-                createdAt = now,
-                updatedAt = now
-            )
-            dao.insertDocument(entity)
-            dao.insertPages(pageEntities)
-            importedDocs.add(entity)
         }
         importedDocs
     }
@@ -358,10 +609,13 @@ class DocumentRepository(
         val docWithPages = dao.getDocumentWithPages(documentId) ?: return@withContext ""
         val combined = StringBuilder()
         docWithPages.orderedPages.forEachIndexed { idx, page ->
-            val bmp = ImageProcessingEngine.decodeSampledBitmap(page.imagePath, 1800)
+            val bmp = ImageProcessingEngine.decodeSampledBitmap(page.imagePath, 2200)
             if (bmp != null) {
-                val res = ocrEngine.extractTextOffline(bmp)
-                bmp.recycle()
+                val res = try {
+                    ocrEngine.extractTextOffline(bmp)
+                } finally {
+                    bmp.recycle()
+                }
                 dao.updatePage(page.copy(extractedText = res.fullText))
                 if (res.fullText.isNotBlank()) {
                     if (docWithPages.orderedPages.size > 1) {
@@ -417,17 +671,24 @@ class DocumentRepository(
         pageMutationMutex.withLock {
             val latestPage = dao.getPageById(pageId) ?: return@withLock
             val oldBase = latestPage.resolvedBaseImagePath()
-            val currentBmp = ImageProcessingEngine.decodeSampledBitmap(oldBase, 1800)
-                ?: ImageProcessingEngine.decodeSampledBitmap(latestPage.originalImagePath, 1800)
+            val currentBmp = ImageProcessingEngine.decodeSampledBitmap(oldBase, 2400)
+                ?: ImageProcessingEngine.decodeSampledBitmap(latestPage.originalImagePath, 2400)
                 ?: return@withLock
             val oldW = currentBmp.width.toFloat().coerceAtLeast(1f)
             val oldH = currentBmp.height.toFloat().coerceAtLeast(1f)
-            val rotated = ImageProcessingEngine.rotateBitmap(currentBmp, deltaRotation.toFloat())
             val docDir = File(vaultDir, latestPage.documentId).apply { mkdirs() }
             val newBaseFile = File(docDir, "base_${latestPage.pageIndex + 1}_v${System.nanoTime()}.jpg")
-            ImageProcessingEngine.saveBitmapAsJpeg(rotated, newBaseFile, 94)
-            if (rotated != currentBmp) rotated.recycle()
-            currentBmp.recycle()
+            var rotated: Bitmap? = null
+            try {
+                rotated = ImageProcessingEngine.rotateBitmap(currentBmp, deltaRotation.toFloat())
+                ImageProcessingEngine.saveBitmapAsJpeg(rotated, newBaseFile, 95)
+            } catch (e: Exception) {
+                newBaseFile.delete()
+                throw e
+            } finally {
+                if (rotated != null && rotated !== currentBmp) rotated.recycle()
+                currentBmp.recycle()
+            }
 
             val steps = (((deltaRotation / 90) % 4) + 4) % 4
             if (steps != 0) {
@@ -488,19 +749,26 @@ class DocumentRepository(
         pageMutationMutex.withLock {
             val latestPage = dao.getPageById(page.id) ?: page
             val oldBase = latestPage.resolvedBaseImagePath()
-            val raw = ImageProcessingEngine.decodeSampledBitmap(latestPage.originalImagePath, 1800)
-                ?: ImageProcessingEngine.decodeSampledBitmap(oldBase, 1800)
+            val raw = ImageProcessingEngine.decodeSampledBitmap(latestPage.originalImagePath, 2400)
+                ?: ImageProcessingEngine.decodeSampledBitmap(oldBase, 2400)
                 ?: return@withLock
             val newRot = ((latestPage.rotationDegrees + deltaRotation) % 360 + 360) % 360
-            val rotated = ImageProcessingEngine.rotateBitmap(raw, newRot.toFloat())
-            val filtered = ImageProcessingEngine.applyDocumentFilter(rotated, newFilter)
-
             val docDir = File(vaultDir, latestPage.documentId).apply { mkdirs() }
             val newBaseFile = File(docDir, "base_${latestPage.pageIndex + 1}_v${System.nanoTime()}.jpg")
-            ImageProcessingEngine.saveBitmapAsJpeg(filtered, newBaseFile, 92)
-            if (filtered != rotated) filtered.recycle()
-            if (rotated != raw) rotated.recycle()
-            raw.recycle()
+            var rotated: Bitmap? = null
+            var filtered: Bitmap? = null
+            try {
+                rotated = ImageProcessingEngine.rotateBitmap(raw, newRot.toFloat())
+                filtered = ImageProcessingEngine.applyDocumentFilter(rotated, newFilter)
+                ImageProcessingEngine.saveBitmapAsJpeg(filtered, newBaseFile, 95)
+            } catch (e: Exception) {
+                newBaseFile.delete()
+                throw e
+            } finally {
+                if (filtered != null && filtered !== rotated) filtered.recycle()
+                if (rotated != null && rotated !== raw) rotated.recycle()
+                raw.recycle()
+            }
 
             val updatedPage = latestPage.copy(
                 baseImagePath = newBaseFile.absolutePath,
@@ -640,23 +908,22 @@ class DocumentRepository(
         val docWithPages = dao.getDocumentWithPages(documentId) ?: return
         val docDir = File(vaultDir, documentId).apply { mkdirs() }
         val ordered = docWithPages.orderedPages
-        val bitmaps = ordered.mapNotNull {
-            ImageProcessingEngine.decodeSampledBitmap(it.imagePath, 1600)
-        }
+        val imagePaths = ordered.map { it.imagePath }
         val updatedThumb = ordered.firstOrNull()?.imagePath ?: docWithPages.document.thumbnailPath
-        if (bitmaps.isNotEmpty()) {
+        if (imagePaths.isNotEmpty()) {
             val pdfFile = File(docDir, "document.pdf")
-            DocumentFormatEngine.exportBitmapsToPdf(bitmaps, pdfFile)
-            bitmaps.forEach { it.recycle() }
-            dao.updateDocument(
-                docWithPages.document.copy(
-                    sourceFilePath = pdfFile.absolutePath,
-                    thumbnailPath = updatedThumb,
-                    byteSize = pdfFile.length(),
-                    updatedAt = System.currentTimeMillis(),
-                    syncStatus = SyncStatus.PENDING_SYNC.name
+            val written = DocumentFormatEngine.exportImagePathsToPdf(imagePaths, pdfFile, maxDimension = 2200)
+            if (written > 0) {
+                dao.updateDocument(
+                    docWithPages.document.copy(
+                        sourceFilePath = pdfFile.absolutePath,
+                        thumbnailPath = updatedThumb,
+                        byteSize = pdfFile.length(),
+                        updatedAt = System.currentTimeMillis(),
+                        syncStatus = SyncStatus.PENDING_SYNC.name
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -670,20 +937,19 @@ class DocumentRepository(
             when (format) {
                 ExportFormat.PDF -> {
                     val outFile = File(exportDir, "$safeName.pdf")
-                    val bitmaps = docWithPages.orderedPages.mapNotNull {
-                        ImageProcessingEngine.decodeSampledBitmap(it.imagePath, 1600)
-                    }
-                    if (bitmaps.isNotEmpty()) {
-                        DocumentFormatEngine.exportBitmapsToPdf(bitmaps, outFile)
-                        bitmaps.forEach { it.recycle() }
-                    } else {
+                    val pagePaths = docWithPages.orderedPages.map { it.imagePath }
+                    val written = DocumentFormatEngine.exportImagePathsToPdf(pagePaths, outFile, maxDimension = 2400)
+                    if (written == 0) {
                         val fallbackPages = DocumentFormatEngine.renderTextToPreviewPages(
                             docWithPages.document.title,
                             "EXPORTED PDF",
                             docWithPages.document.ocrText
                         )
-                        DocumentFormatEngine.exportBitmapsToPdf(fallbackPages, outFile)
-                        fallbackPages.forEach { it.recycle() }
+                        try {
+                            DocumentFormatEngine.exportBitmapsToPdf(fallbackPages, outFile)
+                        } finally {
+                            fallbackPages.forEach { it.recycle() }
+                        }
                     }
                     listOf(outFile)
                 }
@@ -695,16 +961,13 @@ class DocumentRepository(
                 }
                 ExportFormat.PPTX -> {
                     val outFile = File(exportDir, "$safeName.pptx")
-                    val bitmaps = docWithPages.orderedPages.mapNotNull {
-                        ImageProcessingEngine.decodeSampledBitmap(it.imagePath, 1600)
-                    }
-                    DocumentFormatEngine.exportToPptx(
+                    DocumentFormatEngine.exportImagePathsToPptx(
                         title = docWithPages.document.title,
-                        pageBitmaps = bitmaps,
+                        imagePaths = docWithPages.orderedPages.map { it.imagePath },
                         fallbackText = buildExportBodyText(docWithPages.document),
-                        outFile = outFile
+                        outFile = outFile,
+                        maxDimension = 2000
                     )
-                    bitmaps.forEach { it.recycle() }
                     listOf(outFile)
                 }
                 ExportFormat.TXT, ExportFormat.MARKDOWN -> {
@@ -723,20 +986,33 @@ class DocumentRepository(
                     } else {
                         Bitmap.CompressFormat.PNG
                     }
-                    val quality = if (format == ExportFormat.JPG) 94 else 100
+                    val quality = if (format == ExportFormat.JPG) 95 else 100
                     val ordered = docWithPages.orderedPages
                     val outputFiles = mutableListOf<File>()
                     if (ordered.isNotEmpty()) {
                         ordered.forEachIndexed { idx, page ->
-                            val bmp = ImageProcessingEngine.decodeSampledBitmap(page.imagePath, 2000)
-                            if (bmp != null) {
-                                val suffix = if (ordered.size == 1) "" else "_page_${idx + 1}"
-                                val imgOut = File(exportDir, "$safeName$suffix.${format.extension}")
-                                FileOutputStream(imgOut).use { fos ->
-                                    bmp.compress(compressFormat, quality, fos)
-                                }
-                                bmp.recycle()
+                            val suffix = if (ordered.size == 1) "" else "_page_${idx + 1}"
+                            val imgOut = File(exportDir, "$safeName$suffix.${format.extension}")
+                            val sourceFile = File(page.imagePath)
+                            val sourceExt = detectImageExtension(sourceFile)
+                            val exif = ImageProcessingEngine.readExifOrientation(sourceFile.absolutePath)
+                            val sameFormat = (format == ExportFormat.JPG && sourceExt == "jpg") ||
+                                (format == ExportFormat.PNG && sourceExt == "png")
+                            if (sameFormat && ImageProcessingEngine.shouldCopySourceWithoutReencoding(exif) && sourceFile.exists()) {
+                                copyFileSafely(sourceFile, imgOut)
                                 outputFiles.add(imgOut)
+                            } else {
+                                val bmp = ImageProcessingEngine.decodeSampledBitmap(page.imagePath, 3000)
+                                if (bmp != null) {
+                                    try {
+                                        FileOutputStream(imgOut).use { fos ->
+                                            bmp.compress(compressFormat, quality, fos)
+                                        }
+                                        outputFiles.add(imgOut)
+                                    } finally {
+                                        bmp.recycle()
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -745,14 +1021,17 @@ class DocumentRepository(
                             docWithPages.document.resolvedDocType().label.uppercase(),
                             docWithPages.document.ocrText
                         )
-                        rendered.forEachIndexed { idx, bmp ->
-                            val suffix = if (rendered.size == 1) "" else "_page_${idx + 1}"
-                            val imgOut = File(exportDir, "$safeName$suffix.${format.extension}")
-                            FileOutputStream(imgOut).use { fos ->
-                                bmp.compress(compressFormat, quality, fos)
+                        try {
+                            rendered.forEachIndexed { idx, bmp ->
+                                val suffix = if (rendered.size == 1) "" else "_page_${idx + 1}"
+                                val imgOut = File(exportDir, "$safeName$suffix.${format.extension}")
+                                FileOutputStream(imgOut).use { fos ->
+                                    bmp.compress(compressFormat, quality, fos)
+                                }
+                                outputFiles.add(imgOut)
                             }
-                            bmp.recycle()
-                            outputFiles.add(imgOut)
+                        } finally {
+                            rendered.forEach { it.recycle() }
                         }
                     }
                     outputFiles
@@ -769,7 +1048,11 @@ class DocumentRepository(
     ): com.example.engine.DeviceSaveResult = withContext(Dispatchers.IO) {
         val files = exportDocumentFiles(documentId, format)
         if (files.isEmpty()) return@withContext com.example.engine.DeviceSaveResult(0, "")
-        DocumentFormatEngine.saveFilesToDeviceDownloads(context, files, format.mimeType)
+        try {
+            DocumentFormatEngine.saveFilesToDeviceDownloads(context, files, format.mimeType)
+        } finally {
+            files.forEach { it.delete() }
+        }
     }
 
     suspend fun writeExportToUri(
@@ -779,15 +1062,19 @@ class DocumentRepository(
         markDriveSynced: Boolean = true
     ): Boolean = withContext(Dispatchers.IO) {
         val file = exportDocumentFile(documentId, format) ?: return@withContext false
-        context.contentResolver.openOutputStream(targetUri)?.use { out ->
-            file.inputStream().use { input -> input.copyTo(out) }
-        } ?: return@withContext false
+        try {
+            context.contentResolver.openOutputStream(targetUri)?.use { out ->
+                file.inputStream().use { input -> input.copyTo(out) }
+            } ?: return@withContext false
 
-        if (markDriveSynced) {
-            dao.updateDriveSynced(documentId, true, System.currentTimeMillis())
-            dao.updateSyncStatus(documentId, SyncStatus.PENDING_SYNC.name)
+            if (markDriveSynced) {
+                dao.updateDriveSynced(documentId, true, System.currentTimeMillis())
+                dao.updateSyncStatus(documentId, SyncStatus.PENDING_SYNC.name)
+            }
+            true
+        } finally {
+            file.delete()
         }
-        true
     }
 
     private fun buildExportCsv(docWithPages: DocumentWithPages): String {
@@ -877,5 +1164,88 @@ class DocumentRepository(
         )
         dao.insertDocument(entity)
         dao.insertPages(pageEntities)
+    }
+
+    fun cleanupDraftFiles(
+        drafts: Collection<BatchDraftPage>,
+        protectedPaths: Set<String> = emptySet()
+    ): Int = cleanupDraftFilesInternal(drafts, protectedPaths)
+
+    fun cleanupOrphanedDraftFiles(activePaths: Set<String> = emptySet()): Int =
+        cleanupOrphanedDraftFilesInternal(vaultDir, activePaths)
+
+    companion object {
+        fun isDraftTempFileName(name: String): Boolean =
+            name.startsWith("draft_orig_") || name.startsWith("draft_prev_")
+
+        fun needsPixelReprocessing(
+            applyPerspectiveWarp: Boolean,
+            rotationDegrees: Int,
+            filter: ScanFilter
+        ): Boolean {
+            val normalizedRot = ((rotationDegrees % 360) + 360) % 360
+            return applyPerspectiveWarp || normalizedRot != 0 || filter != ScanFilter.ORIGINAL
+        }
+
+        fun detectImageExtension(file: File): String {
+            if (file.name.lowercase().endsWith(".png")) return "png"
+            if (file.exists() && file.length() >= 4L) {
+                val isPngHeader = runCatching {
+                    file.inputStream().use { stream ->
+                        val header = ByteArray(4)
+                        stream.read(header) == 4 &&
+                            header[0] == 0x89.toByte() &&
+                            header[1] == 0x50.toByte() &&
+                            header[2] == 0x4E.toByte() &&
+                            header[3] == 0x47.toByte()
+                    }
+                }.getOrDefault(false)
+                if (isPngHeader) return "png"
+            }
+            return "jpg"
+        }
+
+        fun copyFileSafely(source: File, dest: File) {
+            if (source.absolutePath == dest.absolutePath) return
+            dest.parentFile?.mkdirs()
+            source.inputStream().use { input ->
+                FileOutputStream(dest).use { output ->
+                    input.copyTo(output)
+                }
+            }
+        }
+
+        fun cleanupDraftFilesInternal(
+            drafts: Collection<BatchDraftPage>,
+            protectedPaths: Set<String> = emptySet()
+        ): Int {
+            var deleted = 0
+            drafts.forEach { draft ->
+                listOf(draft.originalPath, draft.previewPath)
+                    .distinct()
+                    .filter { it.isNotBlank() && it !in protectedPaths }
+                    .forEach { path ->
+                        val file = File(path)
+                        if (file.exists() && file.isFile && isDraftTempFileName(file.name) && file.delete()) {
+                            deleted++
+                        }
+                    }
+            }
+            return deleted
+        }
+
+        fun cleanupOrphanedDraftFilesInternal(
+            vaultDir: File,
+            activePaths: Set<String> = emptySet()
+        ): Int {
+            if (!vaultDir.exists() || !vaultDir.isDirectory) return 0
+            var deleted = 0
+            vaultDir.listFiles()?.forEach { file ->
+                if (file.isFile && isDraftTempFileName(file.name) && file.absolutePath !in activePaths) {
+                    if (file.delete()) deleted++
+                }
+            }
+            return deleted
+        }
     }
 }

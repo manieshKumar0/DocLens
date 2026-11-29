@@ -123,6 +123,12 @@ class MainViewModel(
 
     private val draftReprocessMutex = Mutex()
 
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.cleanupOrphanedDraftFiles(emptySet())
+        }
+    }
+
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
     }
@@ -163,6 +169,10 @@ class MainViewModel(
                 throw e
             } catch (e: Exception) {
                 _statusBanner.value = e.localizedMessage ?: "Failed to add page to batch."
+            } finally {
+                withContext(Dispatchers.IO) {
+                    file.delete()
+                }
             }
         }
     }
@@ -174,21 +184,30 @@ class MainViewModel(
                 val prefs = userPreferences.value
                 uris.forEachIndexed { idx, uri ->
                     _batchProgress.value = BatchProgress(true, idx + 1, uris.size, "Preparing page ${idx + 1}...")
-                    val temp = File(context.cacheDir, "batch_pick_${System.currentTimeMillis()}_$idx.jpg")
-                    withContext(Dispatchers.IO) {
-                        context.contentResolver.openInputStream(uri)?.use { input ->
-                            temp.outputStream().use { output -> input.copyTo(output) }
+                    val mime = withContext(Dispatchers.IO) {
+                        context.contentResolver.getType(uri)
+                    }
+                    val ext = if (mime.equals("image/png", ignoreCase = true)) "png" else "jpg"
+                    val temp = File(context.cacheDir, "batch_pick_${System.currentTimeMillis()}_$idx.$ext")
+                    try {
+                        withContext(Dispatchers.IO) {
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                temp.outputStream().use { output -> input.copyTo(output) }
+                            }
+                        }
+                        if (temp.exists() && temp.length() > 0) {
+                            val draft = repository.createDraftPageFromFile(
+                                sourceFile = temp,
+                                defaultFilter = prefs.defaultFilter,
+                                autoEdgeDetection = prefs.autoEdgeDetection
+                            )
+                            _batchQueue.update { it + draft }
+                        }
+                    } finally {
+                        withContext(Dispatchers.IO) {
+                            temp.delete()
                         }
                     }
-                    if (temp.exists() && temp.length() > 0) {
-                        val draft = repository.createDraftPageFromFile(
-                            sourceFile = temp,
-                            defaultFilter = prefs.defaultFilter,
-                            autoEdgeDetection = prefs.autoEdgeDetection
-                        )
-                        _batchQueue.update { it + draft }
-                    }
-                    temp.delete()
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -226,29 +245,68 @@ class MainViewModel(
             draftReprocessMutex.withLock {
                 val latest = _batchQueue.value.find { it.id == pageId } ?: return@withLock
                 val applyWarp = latest.shouldApplyPerspectiveWarp(userPreferences.value.autoEdgeDetection)
-                val updated = repository.reprocessDraftPage(
-                    draft = latest,
-                    applyPerspectiveWarp = applyWarp
-                )
-                _batchQueue.update { list ->
-                    list.map { current ->
-                        if (current.id == pageId) {
-                            current.copy(previewPath = updated.previewPath)
-                        } else {
-                            current
+                try {
+                    val updated = repository.reprocessDraftPage(
+                        draft = latest,
+                        applyPerspectiveWarp = applyWarp
+                    )
+                    var applied = false
+                    _batchQueue.update { list ->
+                        list.map { current ->
+                            if (current.id == pageId) {
+                                applied = true
+                                current.copy(previewPath = updated.previewPath)
+                            } else {
+                                current
+                            }
                         }
                     }
+                    if (!applied && updated.previewPath != latest.previewPath) {
+                        withContext(Dispatchers.IO) {
+                            repository.cleanupDraftFiles(listOf(updated))
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _statusBanner.value = e.localizedMessage ?: "Failed to update page preview."
                 }
             }
         }
     }
 
     fun removeDraftPage(pageId: String) {
-        _batchQueue.update { list -> list.filterNot { it.id == pageId } }
+        var removed: BatchDraftPage? = null
+        _batchQueue.update { list ->
+            removed = list.find { it.id == pageId }
+            list.filterNot { it.id == pageId }
+        }
+        val target = removed ?: return
+        viewModelScope.launch {
+            draftReprocessMutex.withLock {
+                val activePaths = _batchQueue.value.flatMap { listOf(it.originalPath, it.previewPath) }.toSet()
+                withContext(Dispatchers.IO) {
+                    repository.cleanupDraftFiles(listOf(target), activePaths)
+                }
+            }
+        }
     }
 
     fun clearBatchQueue() {
-        _batchQueue.value = emptyList()
+        var previous: List<BatchDraftPage> = emptyList()
+        _batchQueue.update { current ->
+            previous = current
+            emptyList()
+        }
+        if (previous.isEmpty()) return
+        viewModelScope.launch {
+            draftReprocessMutex.withLock {
+                val activePaths = _batchQueue.value.flatMap { listOf(it.originalPath, it.previewPath) }.toSet()
+                withContext(Dispatchers.IO) {
+                    repository.cleanupDraftFiles(previous, activePaths)
+                }
+            }
+        }
     }
 
     fun saveBatchQueue(title: String, folderTag: String, onSaved: (String) -> Unit) {
@@ -269,7 +327,14 @@ class MainViewModel(
                         _batchProgress.value = BatchProgress(true, current, total, "OCR scanning page $current of $total...")
                     }
                 )
-                _batchQueue.value = emptyList()
+                val savedIds = queue.map { it.id }.toSet()
+                _batchQueue.update { list -> list.filterNot { it.id in savedIds } }
+                draftReprocessMutex.withLock {
+                    val activePaths = _batchQueue.value.flatMap { listOf(it.originalPath, it.previewPath) }.toSet()
+                    withContext(Dispatchers.IO) {
+                        repository.cleanupDraftFiles(queue, activePaths)
+                    }
+                }
                 _statusBanner.value = "Saved \"${saved.title}\" (${saved.pageCount} pages)"
                 onSaved(saved.id)
             } catch (e: CancellationException) {
@@ -334,8 +399,11 @@ class MainViewModel(
                 val bmp = withContext(Dispatchers.IO) {
                     ImageProcessingEngine.decodeSampledBitmap(pageImagePath, 1600)
                 } ?: throw IllegalStateException("Could not read page image.")
-                val res = aiRepository.enhanceScanWithAi(bmp)
-                bmp.recycle()
+                val res = try {
+                    aiRepository.enhanceScanWithAi(bmp)
+                } finally {
+                    bmp.recycle()
+                }
                 res.onSuccess { extraction ->
                     val formattedSummary = buildString {
                         append("[${extraction.documentType}] ${extraction.summary}")
@@ -520,24 +588,34 @@ class MainViewModel(
     // --- OCR Lab quick standalone image-to-text extractor ---
     fun runOcrLabOnImageUri(context: android.content.Context, uri: Uri) {
         viewModelScope.launch {
+            val previousPreviewPath = _ocrLabState.value.previewPath
             _ocrLabState.update { it.copy(isProcessing = true, error = null) }
+            val temp = File(context.cacheDir, "ocrlab_${System.currentTimeMillis()}.jpg")
             try {
                 val name = withContext(Dispatchers.IO) {
                     DocumentFormatEngine.resolveDisplayName(context, uri)
                 }
-                val temp = File(context.cacheDir, "ocrlab_${System.currentTimeMillis()}.jpg")
                 withContext(Dispatchers.IO) {
                     context.contentResolver.openInputStream(uri)?.use { input ->
                         temp.outputStream().use { output -> input.copyTo(output) }
                     }
                 }
                 val bmp = withContext(Dispatchers.IO) {
-                    ImageProcessingEngine.decodeSampledBitmap(temp.absolutePath, 1800)
+                    ImageProcessingEngine.decodeSampledBitmap(temp.absolutePath, 2200)
                 } ?: throw IllegalStateException("Could not decode selected image.")
-                val res = withContext(Dispatchers.Default) {
-                    repository.ocrEngine.extractTextOffline(bmp)
+                val res = try {
+                    withContext(Dispatchers.Default) {
+                        repository.ocrEngine.extractTextOffline(bmp)
+                    }
+                } finally {
+                    bmp.recycle()
                 }
-                bmp.recycle()
+                if (previousPreviewPath.isNotBlank() && previousPreviewPath != temp.absolutePath) {
+                    withContext(Dispatchers.IO) {
+                        val old = File(previousPreviewPath)
+                        if (old.name.startsWith("ocrlab_")) old.delete()
+                    }
+                }
                 _ocrLabState.value = OcrLabState(
                     isProcessing = false,
                     previewPath = temp.absolutePath,
@@ -547,8 +625,10 @@ class MainViewModel(
                     sourceTitle = name.substringBeforeLast('.')
                 )
             } catch (e: CancellationException) {
+                withContext(Dispatchers.IO) { temp.delete() }
                 throw e
             } catch (e: Exception) {
+                withContext(Dispatchers.IO) { temp.delete() }
                 _ocrLabState.update {
                     it.copy(isProcessing = false, error = e.localizedMessage ?: "OCR failed")
                 }
@@ -573,7 +653,11 @@ class MainViewModel(
                     ImageProcessingEngine.decodeSampledBitmap(current.previewPath, 1600)
                 }
                 if (bmp != null) {
-                    aiRepository.enhanceScanWithAi(bmp).map { it.cleanedMarkdown }.also { bmp.recycle() }
+                    try {
+                        aiRepository.enhanceScanWithAi(bmp).map { it.cleanedMarkdown }
+                    } finally {
+                        bmp.recycle()
+                    }
                 } else {
                     aiRepository.transformOrSummarizeText(current.extractedText, "Clean and format this OCR text.")
                 }
