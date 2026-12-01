@@ -13,10 +13,12 @@ import androidx.compose.ui.geometry.Offset
 import com.example.data.local.ScanFilter
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 data class ExifOrientationTransform(
     val rotationDegrees: Int,
@@ -137,6 +139,22 @@ data class FittedImageRect(
         quad.asList().map(::normalizedToCanvas)
 }
 
+data class LumaSampleFrame(
+    val data: IntArray,
+    val width: Int,
+    val height: Int,
+    val orientedSourceWidth: Int,
+    val orientedSourceHeight: Int,
+    val sharpnessScore: Float
+)
+
+private data class LineModel(
+    val slope: Float,
+    val intercept: Float,
+    val inlierCount: Int,
+    val inlierScore: Float
+)
+
 object ImageProcessingEngine {
 
     fun computeFittedImageRect(
@@ -201,12 +219,128 @@ object ImageProcessingEngine {
     }
 
     /**
-     * Fast automatic document edge & corner detector using luminance gradients on a downscaled
-     * image. Works offline in real-time on CameraX ImageAnalysis frames and imported photos.
+     * Extracts an aspect-preserving, rotation-corrected luminance frame directly from a CameraX
+     * Y-plane buffer, respecting rowStride and pixelStride without JPEG compression or ARGB
+     * bitmap allocation. Also measures native-resolution center sharpness for blur gating.
+     */
+    fun extractOrientedLumaFrame(
+        yBuffer: ByteBuffer,
+        rowStride: Int,
+        pixelStride: Int,
+        srcWidth: Int,
+        srcHeight: Int,
+        rotationDegrees: Int,
+        targetMaxDim: Int = 160
+    ): LumaSampleFrame? {
+        if (srcWidth <= 0 || srcHeight <= 0 || rowStride <= 0 || pixelStride <= 0) return null
+        val buf = yBuffer.duplicate().apply { rewind() }
+        val limit = buf.limit()
+        if (limit <= 0) return null
+
+        val (orientedW, orientedH) = PreviewCoordinateMapper.orientedDimensions(
+            rawWidth = srcWidth,
+            rawHeight = srcHeight,
+            rotationDegrees = rotationDegrees
+        )
+        val scale = targetMaxDim.toFloat() / max(orientedW, orientedH).toFloat()
+        val sampleW = (orientedW * scale).roundToInt().coerceAtLeast(32)
+        val sampleH = (orientedH * scale).roundToInt().coerceAtLeast(32)
+
+        val luma = IntArray(sampleW * sampleH)
+        for (dy in 0 until sampleH) {
+            val ry = (dy + 0.5f) / sampleH
+            for (dx in 0 until sampleW) {
+                val rx = (dx + 0.5f) / sampleW
+                val srcNorm = PreviewCoordinateMapper.mapRotatedNormToSourceNorm(rx, ry, rotationDegrees)
+                val sx = (srcNorm.x * (srcWidth - 1)).roundToInt().coerceIn(0, srcWidth - 1)
+                val sy = (srcNorm.y * (srcHeight - 1)).roundToInt().coerceIn(0, srcHeight - 1)
+                val idx = sy * rowStride + sx * pixelStride
+                luma[dy * sampleW + dx] = if (idx in 0 until limit) (buf.get(idx).toInt() and 0xFF) else 0
+            }
+        }
+
+        val sharpness = computeNativeCenterSharpness(
+            buf = buf,
+            limit = limit,
+            rowStride = rowStride,
+            pixelStride = pixelStride,
+            srcWidth = srcWidth,
+            srcHeight = srcHeight
+        )
+
+        return LumaSampleFrame(
+            data = luma,
+            width = sampleW,
+            height = sampleH,
+            orientedSourceWidth = orientedW,
+            orientedSourceHeight = orientedH,
+            sharpnessScore = sharpness
+        )
+    }
+
+    private fun computeNativeCenterSharpness(
+        buf: ByteBuffer,
+        limit: Int,
+        rowStride: Int,
+        pixelStride: Int,
+        srcWidth: Int,
+        srcHeight: Int
+    ): Float {
+        if (srcWidth < 16 || srcHeight < 16) return 1f
+        val step = if (min(srcWidth, srcHeight) >= 480) 2 else 1
+        val halfSpan = 32 * step
+        val cx = srcWidth / 2
+        val cy = srcHeight / 2
+        val startX = (cx - halfSpan).coerceAtLeast(step)
+        val endX = (cx + halfSpan).coerceAtMost(srcWidth - 1 - step)
+        val startY = (cy - halfSpan).coerceAtLeast(step)
+        val endY = (cy + halfSpan).coerceAtMost(srcHeight - 1 - step)
+
+        var lapSum = 0L
+        var samples = 0
+        var y = startY
+        while (y <= endY) {
+            val rowBase = y * rowStride
+            val upBase = (y - step) * rowStride
+            val downBase = (y + step) * rowStride
+            var x = startX
+            while (x <= endX) {
+                val xOff = x * pixelStride
+                val cIdx = rowBase + xOff
+                val lIdx = rowBase + (x - step) * pixelStride
+                val rIdx = rowBase + (x + step) * pixelStride
+                val uIdx = upBase + xOff
+                val dIdx = downBase + xOff
+                if (cIdx in 0 until limit && lIdx in 0 until limit && rIdx in 0 until limit &&
+                    uIdx in 0 until limit && dIdx in 0 until limit
+                ) {
+                    val c = buf.get(cIdx).toInt() and 0xFF
+                    val l = buf.get(lIdx).toInt() and 0xFF
+                    val r = buf.get(rIdx).toInt() and 0xFF
+                    val u = buf.get(uIdx).toInt() and 0xFF
+                    val d = buf.get(dIdx).toInt() and 0xFF
+                    lapSum += abs(4 * c - l - r - u - d)
+                    samples++
+                }
+                x += step * 2
+            }
+            y += step * 2
+        }
+        if (samples == 0) return 0.5f
+        val meanLap = lapSum.toFloat() / samples.toFloat()
+        return (meanLap / 18f).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Fast automatic document edge & corner detector using smoothed luminance gradients on an
+     * aspect-preserving downscaled bitmap.
      */
     fun detectDocumentCorners(bitmap: Bitmap): DocumentQuad {
-        val sampleW = 96
-        val sampleH = 128
+        val maxSide = max(bitmap.width, bitmap.height).coerceAtLeast(1)
+        val scale = 160f / maxSide.toFloat()
+        val sampleW = (bitmap.width * scale).roundToInt().coerceAtLeast(32)
+        val sampleH = (bitmap.height * scale).roundToInt().coerceAtLeast(32)
+
         val scaled = Bitmap.createScaledBitmap(bitmap, sampleW, sampleH, true)
         val pixels = IntArray(sampleW * sampleH)
         scaled.getPixels(pixels, 0, sampleW, 0, 0, sampleW, sampleH)
@@ -220,11 +354,356 @@ object ImageProcessingEngine {
             val b = c and 0xFF
             luma[i] = (r * 77 + g * 150 + b * 29) shr 8
         }
+        return detectDocumentCornersFromLuma(luma, sampleW, sampleH)
+    }
 
-        // Find strong edge points in each quadrant relative to image center
-        val centerLuma = luma[(sampleH / 2) * sampleW + (sampleW / 2)]
-        val minEdgeThreshold = 28
+    /**
+     * Pure luminance document boundary detector combining 3x3 binomial smoothing, outer-margin
+     * directional edge sweeps, trimmed consensus line fitting, and perimeter support validation.
+     */
+    fun detectDocumentCornersFromLuma(
+        luma: IntArray,
+        width: Int,
+        height: Int
+    ): DocumentQuad {
+        if (width < 24 || height < 24 || luma.size < width * height) {
+            return DocumentQuad(confidence = 0.15f)
+        }
 
+        // 3x3 binomial smoothing suppresses shot noise and fine interior print texture
+        val smooth = IntArray(width * height)
+        for (y in 0 until height) {
+            val ym = max(0, y - 1)
+            val yp = min(height - 1, y + 1)
+            for (x in 0 until width) {
+                val xm = max(0, x - 1)
+                val xp = min(width - 1, x + 1)
+                val acc = luma[ym * width + xm] + 2 * luma[ym * width + x] + luma[ym * width + xp] +
+                    2 * luma[y * width + xm] + 4 * luma[y * width + x] + 2 * luma[y * width + xp] +
+                    luma[yp * width + xm] + 2 * luma[yp * width + x] + luma[yp * width + xp]
+                smooth[y * width + x] = acc shr 4
+            }
+        }
+
+        val gxArr = IntArray(width * height)
+        val gyArr = IntArray(width * height)
+        val gradArr = IntArray(width * height)
+        var gradSum = 0L
+        var gradCount = 0
+
+        for (y in 2 until height - 2) {
+            for (x in 2 until width - 2) {
+                val idx = y * width + x
+                val gx = smooth[idx + 1] - smooth[idx - 1]
+                val gy = smooth[idx + width] - smooth[idx - width]
+                val g = abs(gx) + abs(gy)
+                gxArr[idx] = gx
+                gyArr[idx] = gy
+                gradArr[idx] = g
+                gradSum += g
+                gradCount++
+            }
+        }
+
+        val avgGrad = if (gradCount > 0) gradSum.toFloat() / gradCount.toFloat() else 0f
+        if (avgGrad < 2.2f) {
+            return DocumentQuad(confidence = 0.15f)
+        }
+        val edgeThresh = max(18f, avgGrad * 2.1f)
+
+        val lineQuad = detectQuadViaBoundaryLines(
+            width = width,
+            height = height,
+            gxArr = gxArr,
+            gyArr = gyArr,
+            gradArr = gradArr,
+            edgeThresh = edgeThresh
+        )
+        if (lineQuad != null) {
+            return lineQuad
+        }
+
+        return detectQuadViaQuadrantFallback(
+            width = width,
+            height = height,
+            gradArr = gradArr,
+            edgeThresh = edgeThresh
+        )
+    }
+
+    private fun detectQuadViaBoundaryLines(
+        width: Int,
+        height: Int,
+        gxArr: IntArray,
+        gyArr: IntArray,
+        gradArr: IntArray,
+        edgeThresh: Float
+    ): DocumentQuad? {
+        val strips = 24
+        val topPts = ArrayList<Offset>(strips)
+        val bottomPts = ArrayList<Offset>(strips)
+        val leftPts = ArrayList<Offset>(strips)
+        val rightPts = ArrayList<Offset>(strips)
+
+        val xMin = max(3, (width * 0.12f).roundToInt())
+        val xMax = min(width - 4, (width * 0.88f).roundToInt())
+        val yMin = max(3, (height * 0.12f).roundToInt())
+        val yMax = min(height - 4, (height * 0.88f).roundToInt())
+
+        val yMidLow = (height * 0.46f).roundToInt()
+        val yMidHigh = (height * 0.54f).roundToInt()
+        val xMidLow = (width * 0.46f).roundToInt()
+        val xMidHigh = (width * 0.54f).roundToInt()
+
+        for (s in 0 until strips) {
+            val frac = if (strips == 1) 0.5f else s.toFloat() / (strips - 1).toFloat()
+            val x = (xMin + frac * (xMax - xMin)).roundToInt().coerceIn(2, width - 3)
+            val y = (yMin + frac * (yMax - yMin)).roundToInt().coerceIn(2, height - 3)
+
+            findOutermostEdgeInColumn(x, 2, yMidLow, 1, width, gyArr, gradArr, edgeThresh)?.let {
+                topPts.add(Offset(x.toFloat(), it.toFloat()))
+            }
+            findOutermostEdgeInColumn(x, height - 3, yMidHigh, -1, width, gyArr, gradArr, edgeThresh)?.let {
+                bottomPts.add(Offset(x.toFloat(), it.toFloat()))
+            }
+            findOutermostEdgeInRow(y, 2, xMidLow, 1, width, gxArr, gradArr, edgeThresh)?.let {
+                leftPts.add(Offset(it.toFloat(), y.toFloat()))
+            }
+            findOutermostEdgeInRow(y, width - 3, xMidHigh, -1, width, gxArr, gradArr, edgeThresh)?.let {
+                rightPts.add(Offset(it.toFloat(), y.toFloat()))
+            }
+        }
+
+        val topLine = fitConsensusLine(topPts, dependentIsY = true) ?: return null
+        val bottomLine = fitConsensusLine(bottomPts, dependentIsY = true) ?: return null
+        val leftLine = fitConsensusLine(leftPts, dependentIsY = false) ?: return null
+        val rightLine = fitConsensusLine(rightPts, dependentIsY = false) ?: return null
+
+        val tlPx = intersectHorizontalAndVertical(topLine, leftLine) ?: return null
+        val trPx = intersectHorizontalAndVertical(topLine, rightLine) ?: return null
+        val brPx = intersectHorizontalAndVertical(bottomLine, rightLine) ?: return null
+        val blPx = intersectHorizontalAndVertical(bottomLine, leftLine) ?: return null
+
+        val candidate = DocumentQuad(
+            topLeft = Offset(tlPx.x / width.toFloat(), tlPx.y / height.toFloat()),
+            topRight = Offset(trPx.x / width.toFloat(), trPx.y / height.toFloat()),
+            bottomRight = Offset(brPx.x / width.toFloat(), brPx.y / height.toFloat()),
+            bottomLeft = Offset(blPx.x / width.toFloat(), blPx.y / height.toFloat()),
+            confidence = 0f
+        )
+
+        val validation = QuadGeometryValidator.validate(candidate)
+        if (!validation.isValid) return null
+
+        val support = measurePerimeterEdgeSupport(validation.normalizedQuad, width, height, gradArr, edgeThresh * 0.72f)
+        if (support < 0.35f) return null
+
+        val inlierRatio = ((topLine.inlierCount + bottomLine.inlierCount + leftLine.inlierCount + rightLine.inlierCount) /
+            (4f * strips.toFloat())).coerceIn(0f, 1f)
+        val conf = (0.38f + 0.42f * support + 0.18f * inlierRatio).coerceIn(0.35f, 0.98f)
+        return validation.normalizedQuad.copy(confidence = conf)
+    }
+
+    private fun findOutermostEdgeInColumn(
+        x: Int,
+        startY: Int,
+        endY: Int,
+        step: Int,
+        width: Int,
+        dirGradArr: IntArray,
+        gradArr: IntArray,
+        edgeThresh: Float
+    ): Int? {
+        var y = startY
+        while (if (step > 0) y <= endY else y >= endY) {
+            val idx = y * width + x
+            val g = gradArr[idx]
+            if (g >= edgeThresh && abs(dirGradArr[idx]) >= g * 0.45f) {
+                var bestY = y
+                var bestG = g
+                for (offset in 1..3) {
+                    val ny = y + step * offset
+                    if ((step > 0 && ny <= endY) || (step < 0 && ny >= endY)) {
+                        val nIdx = ny * width + x
+                        if (gradArr[nIdx] > bestG) {
+                            bestG = gradArr[nIdx]
+                            bestY = ny
+                        }
+                    }
+                }
+                return bestY
+            }
+            y += step
+        }
+        return null
+    }
+
+    private fun findOutermostEdgeInRow(
+        y: Int,
+        startX: Int,
+        endX: Int,
+        step: Int,
+        width: Int,
+        dirGradArr: IntArray,
+        gradArr: IntArray,
+        edgeThresh: Float
+    ): Int? {
+        var x = startX
+        val rowOffset = y * width
+        while (if (step > 0) x <= endX else x >= endX) {
+            val idx = rowOffset + x
+            val g = gradArr[idx]
+            if (g >= edgeThresh && abs(dirGradArr[idx]) >= g * 0.45f) {
+                var bestX = x
+                var bestG = g
+                for (offset in 1..3) {
+                    val nx = x + step * offset
+                    if ((step > 0 && nx <= endX) || (step < 0 && nx >= endX)) {
+                        val nIdx = rowOffset + nx
+                        if (gradArr[nIdx] > bestG) {
+                            bestG = gradArr[nIdx]
+                            bestX = nx
+                        }
+                    }
+                }
+                return bestX
+            }
+            x += step
+        }
+        return null
+    }
+
+    private fun fitConsensusLine(
+        points: List<Offset>,
+        dependentIsY: Boolean,
+        residualThreshold: Float = 2.6f,
+        maxAbsSlope: Float = 0.65f,
+        minInliers: Int = 6
+    ): LineModel? {
+        if (points.size < minInliers) return null
+        val coords = points.map { p -> if (dependentIsY) p.x to p.y else p.y to p.x }
+
+        var bestSlope = 0f
+        var bestIntercept = 0f
+        var bestCount = 0
+        var bestScore = -1f
+
+        for (i in 0 until coords.size) {
+            val (u1, v1) = coords[i]
+            for (j in i + 1 until coords.size) {
+                val (u2, v2) = coords[j]
+                val du = u2 - u1
+                if (abs(du) < 4f) continue
+                val slope = (v2 - v1) / du
+                if (abs(slope) > maxAbsSlope) continue
+                val intercept = v1 - slope * u1
+
+                var count = 0
+                var score = 0f
+                for ((u, v) in coords) {
+                    val res = abs(v - (slope * u + intercept))
+                    if (res <= residualThreshold) {
+                        count++
+                        score += 1f - (res / residualThreshold) * 0.5f
+                    }
+                }
+                if (count > bestCount || (count == bestCount && score > bestScore)) {
+                    bestCount = count
+                    bestScore = score
+                    bestSlope = slope
+                    bestIntercept = intercept
+                }
+            }
+        }
+
+        if (bestCount < minInliers) return null
+
+        // Refit least squares across consensus inliers
+        var sumU = 0.0
+        var sumV = 0.0
+        var n = 0
+        val inliers = coords.filter { (u, v) ->
+            abs(v - (bestSlope * u + bestIntercept)) <= residualThreshold
+        }
+        if (inliers.size < minInliers) return null
+        for ((u, v) in inliers) {
+            sumU += u
+            sumV += v
+            n++
+        }
+        val meanU = sumU / n
+        val meanV = sumV / n
+        var num = 0.0
+        var den = 0.0
+        for ((u, v) in inliers) {
+            val du = u - meanU
+            num += du * (v - meanV)
+            den += du * du
+        }
+        val refinedSlope = if (den > 1e-4) (num / den).toFloat() else bestSlope
+        if (abs(refinedSlope) > maxAbsSlope) return null
+        val refinedIntercept = (meanV - refinedSlope * meanU).toFloat()
+
+        return LineModel(
+            slope = refinedSlope,
+            intercept = refinedIntercept,
+            inlierCount = inliers.size,
+            inlierScore = bestScore
+        )
+    }
+
+    private fun intersectHorizontalAndVertical(hLine: LineModel, vLine: LineModel): Offset? {
+        // hLine: y = m_h * x + b_h ; vLine: x = m_v * y + b_v
+        val denom = 1f - (hLine.slope * vLine.slope)
+        if (abs(denom) < 0.12f) return null
+        val y = (hLine.slope * vLine.intercept + hLine.intercept) / denom
+        val x = vLine.slope * y + vLine.intercept
+        if (!x.isFinite() || !y.isFinite()) return null
+        return Offset(x, y)
+    }
+
+    private fun measurePerimeterEdgeSupport(
+        quad: DocumentQuad,
+        width: Int,
+        height: Int,
+        gradArr: IntArray,
+        thresh: Float
+    ): Float {
+        val pts = quad.asList()
+        val samplesPerEdge = 16
+        var hits = 0
+        var total = 0
+
+        for (e in 0 until 4) {
+            val a = pts[e]
+            val b = pts[(e + 1) % 4]
+            for (s in 1 until samplesPerEdge) {
+                val t = s.toFloat() / samplesPerEdge.toFloat()
+                val px = ((a.x + (b.x - a.x) * t) * width).roundToInt().coerceIn(2, width - 3)
+                val py = ((a.y + (b.y - a.y) * t) * height).roundToInt().coerceIn(2, height - 3)
+
+                var maxLocal = 0
+                for (oy in -2..2) {
+                    val ny = (py + oy).coerceIn(1, height - 2)
+                    for (ox in -2..2) {
+                        val nx = (px + ox).coerceIn(1, width - 2)
+                        val g = gradArr[ny * width + nx]
+                        if (g > maxLocal) maxLocal = g
+                    }
+                }
+                if (maxLocal >= thresh) hits++
+                total++
+            }
+        }
+        return if (total > 0) hits.toFloat() / total.toFloat() else 0f
+    }
+
+    private fun detectQuadViaQuadrantFallback(
+        width: Int,
+        height: Int,
+        gradArr: IntArray,
+        edgeThresh: Float
+    ): DocumentQuad {
         var bestTL = Offset(0.08f, 0.08f)
         var bestTR = Offset(0.92f, 0.08f)
         var bestBR = Offset(0.92f, 0.92f)
@@ -234,70 +713,53 @@ object ImageProcessingEngine {
         var scoreTR = -1f
         var scoreBR = -1f
         var scoreBL = -1f
-        var edgeHits = 0
 
-        for (y in 4 until sampleH - 4) {
-            for (x in 4 until sampleW - 4) {
-                val idx = y * sampleW + x
-                val gx = abs(luma[idx + 1] - luma[idx - 1])
-                val gy = abs(luma[idx + sampleW] - luma[idx - sampleW])
-                val grad = gx + gy
-                if (grad < minEdgeThreshold) continue
-
-                // Prefer edges separating bright paper interior from darker background
-                val nx = x.toFloat() / sampleW
-                val ny = y.toFloat() / sampleH
+        for (y in 4 until height - 4) {
+            for (x in 4 until width - 4) {
+                val grad = gradArr[y * width + x]
+                if (grad < edgeThresh) continue
+                val nx = x.toFloat() / width
+                val ny = y.toFloat() / height
                 val distFromCenter = hypot((nx - 0.5f).toDouble(), (ny - 0.5f).toDouble()).toFloat()
-                val paperBonus = if (abs(luma[idx] - centerLuma) < 75) 1.25f else 0.85f
-                val score = grad * distFromCenter * paperBonus
-                edgeHits++
+                val score = grad * distFromCenter
 
-                if (nx < 0.45f && ny < 0.45f && nx > 0.03f && ny > 0.03f) {
-                    if (score > scoreTL) {
-                        scoreTL = score
-                        bestTL = Offset(nx, ny)
-                    }
-                } else if (nx > 0.55f && ny < 0.45f && nx < 0.97f && ny > 0.03f) {
-                    if (score > scoreTR) {
-                        scoreTR = score
-                        bestTR = Offset(nx, ny)
-                    }
-                } else if (nx > 0.55f && ny > 0.55f && nx < 0.97f && ny < 0.97f) {
-                    if (score > scoreBR) {
-                        scoreBR = score
-                        bestBR = Offset(nx, ny)
-                    }
-                } else if (nx < 0.45f && ny > 0.55f && nx > 0.03f && ny < 0.97f) {
-                    if (score > scoreBL) {
-                        scoreBL = score
-                        bestBL = Offset(nx, ny)
-                    }
+                if (nx < 0.45f && ny < 0.45f && nx > 0.03f && ny > 0.03f && score > scoreTL) {
+                    scoreTL = score
+                    bestTL = Offset(nx, ny)
+                } else if (nx > 0.55f && ny < 0.45f && nx < 0.97f && ny > 0.03f && score > scoreTR) {
+                    scoreTR = score
+                    bestTR = Offset(nx, ny)
+                } else if (nx > 0.55f && ny > 0.55f && nx < 0.97f && ny < 0.97f && score > scoreBR) {
+                    scoreBR = score
+                    bestBR = Offset(nx, ny)
+                } else if (nx < 0.45f && ny > 0.55f && nx > 0.03f && ny < 0.97f && score > scoreBL) {
+                    scoreBL = score
+                    bestBL = Offset(nx, ny)
                 }
             }
         }
 
-        // Validate quad geometry (minimum area & convexity sanity)
-        val widthTop = bestTR.x - bestTL.x
-        val widthBottom = bestBR.x - bestBL.x
-        val heightLeft = bestBL.y - bestTL.y
-        val heightRight = bestBR.y - bestTR.y
-
-        val valid = widthTop > 0.25f && widthBottom > 0.25f &&
-            heightLeft > 0.25f && heightRight > 0.25f &&
-            scoreTL > 0f && scoreTR > 0f && scoreBR > 0f && scoreBL > 0f
-
-        if (!valid) {
+        if (scoreTL <= 0f || scoreTR <= 0f || scoreBR <= 0f || scoreBL <= 0f) {
             return DocumentQuad(confidence = 0.25f)
         }
 
-        val conf = min(0.98f, 0.45f + (edgeHits / 900f))
-        return DocumentQuad(
+        val candidate = DocumentQuad(
             topLeft = bestTL,
             topRight = bestTR,
             bottomRight = bestBR,
             bottomLeft = bestBL,
-            confidence = conf
+            confidence = 0f
         )
+        val validation = QuadGeometryValidator.validate(candidate)
+        if (!validation.isValid) {
+            return DocumentQuad(confidence = 0.25f)
+        }
+        val support = measurePerimeterEdgeSupport(validation.normalizedQuad, width, height, gradArr, edgeThresh * 0.72f)
+        if (support < 0.30f) {
+            return DocumentQuad(confidence = 0.28f)
+        }
+        val conf = (0.32f + 0.52f * support).coerceIn(0.30f, 0.84f)
+        return validation.normalizedQuad.copy(confidence = conf)
     }
 
     /**

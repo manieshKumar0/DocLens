@@ -3,11 +3,7 @@ package com.example.ui.screens
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ImageFormat
-import android.graphics.Rect
-import android.graphics.YuvImage
+import android.util.Size
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -15,11 +11,14 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
-import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.core.animateFloatAsState
@@ -29,6 +28,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -71,6 +71,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -102,8 +103,13 @@ import coil.compose.AsyncImage
 import com.example.data.local.ScanFilter
 import com.example.data.repository.BatchDraftPage
 import com.example.data.repository.CaptureSource
+import com.example.engine.DocumentBoundaryStabilizer
 import com.example.engine.DocumentQuad
 import com.example.engine.ImageProcessingEngine
+import com.example.engine.PreviewCoordinateMapper
+import com.example.engine.PreviewScaleMode
+import com.example.engine.StabilizedBoundaryState
+import com.example.engine.TrackingStatus
 import com.example.ui.theme.DeepInkAbyss
 import com.example.ui.theme.DeepInkSurface
 import com.example.ui.theme.MutedSteelBlue
@@ -115,9 +121,11 @@ import com.example.viewmodel.MainViewModel
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.hypot
 
 @Composable
@@ -154,13 +162,46 @@ fun ScannerScreen(
     var isReviewMode by remember { mutableStateOf(false) }
     var flashEnabled by remember { mutableStateOf(false) }
     var autoCaptureEnabled by remember { mutableStateOf(false) }
-    var liveQuad by remember { mutableStateOf(DocumentQuad()) }
-    var stableEdgeFrames by remember { mutableIntStateOf(0) }
+    var stabilizedState by remember { mutableStateOf(StabilizedBoundaryState()) }
+    var analysisFrameSize by remember { mutableStateOf(IntSize(480, 640)) }
     var docTitle by remember { mutableStateOf("Scan_${System.currentTimeMillis() % 10000}") }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var cameraUnavailable by remember { mutableStateOf(false) }
     var shutterFlash by remember { mutableStateOf(false) }
+    var isCaptureInFlight by remember { mutableStateOf(false) }
+    var focusIndicatorCenter by remember { mutableStateOf<Offset?>(null) }
     val scope = rememberCoroutineScope()
+
+    val stabilizer = remember { DocumentBoundaryStabilizer() }
+    val stabilizerLock = remember { Any() }
+    val captureInFlightAtomic = remember { AtomicBoolean(false) }
+    val autoEdgeEnabledRef = remember { AtomicBoolean(prefs.autoEdgeDetection) }
+    val autoCaptureEnabledRef = remember { AtomicBoolean(autoCaptureEnabled) }
+    val latestBatchCount by rememberUpdatedState(batchQueue.size)
+
+    val previewViewRef = remember { AtomicReference<PreviewView?>(null) }
+    val activeProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
+    val activeAnalyzerRef = remember { AtomicReference<ImageAnalysis?>(null) }
+    val isViewfinderDisposedRef = remember { AtomicBoolean(false) }
+
+    SideEffect {
+        autoEdgeEnabledRef.set(prefs.autoEdgeDetection)
+        autoCaptureEnabledRef.set(autoCaptureEnabled)
+    }
+
+    LaunchedEffect(prefs.autoEdgeDetection, isReviewMode) {
+        if (!prefs.autoEdgeDetection || isReviewMode) {
+            synchronized(stabilizerLock) { stabilizer.reset() }
+            stabilizedState = StabilizedBoundaryState()
+        }
+    }
+
+    LaunchedEffect(focusIndicatorCenter) {
+        if (focusIndicatorCenter != null) {
+            delay(950L)
+            focusIndicatorCenter = null
+        }
+    }
 
     BackHandler {
         if (isReviewMode) {
@@ -200,23 +241,40 @@ fun ScannerScreen(
         }
     }
 
+    val previewResolutionSelector = remember {
+        ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .build()
+    }
     val imageCapture = remember {
         ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .setResolutionSelector(previewResolutionSelector)
             .build()
     }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     DisposableEffect(Unit) {
-        onDispose { analysisExecutor.shutdown() }
+        onDispose {
+            isViewfinderDisposedRef.set(true)
+            runCatching { activeAnalyzerRef.getAndSet(null)?.clearAnalyzer() }
+            runCatching { activeProviderRef.getAndSet(null)?.unbindAll() }
+            analysisExecutor.shutdown()
+        }
     }
 
     fun captureNow() {
+        if (!captureInFlightAtomic.compareAndSet(false, true)) return
+        isCaptureInFlight = true
+        val captureStartMs = System.currentTimeMillis()
+        synchronized(stabilizerLock) {
+            stabilizer.notifyCaptureStarted(captureStartMs)
+        }
         shutterFlash = true
         scope.launch {
             delay(160)
             shutterFlash = false
         }
-        val outFile = File(context.cacheDir, "cam_${System.currentTimeMillis()}.jpg")
+        val outFile = File(context.cacheDir, "cam_${captureStartMs}.jpg")
         val outputOptions = ImageCapture.OutputFileOptions.Builder(outFile).build()
         imageCapture.flashMode = if (flashEnabled) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
         imageCapture.takePicture(
@@ -224,16 +282,22 @@ fun ScannerScreen(
             ContextCompat.getMainExecutor(context),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                    captureInFlightAtomic.set(false)
+                    isCaptureInFlight = false
+                    val newCount = latestBatchCount + 1
                     viewModel.addCapturedFileToBatch(outFile)
-                    viewModel.showStatus("Page ${batchQueue.size + 1} captured — tap Batch to review")
+                    viewModel.showStatus("Page $newCount captured — tap Batch to review")
                 }
 
                 override fun onError(exception: ImageCaptureException) {
+                    captureInFlightAtomic.set(false)
+                    isCaptureInFlight = false
                     viewModel.showStatus("Capture failed: ${exception.localizedMessage}")
                 }
             }
         )
     }
+    val captureNowAction by rememberUpdatedState(::captureNow)
 
     if (isReviewMode && batchQueue.isNotEmpty()) {
         BatchReviewStudio(
@@ -305,45 +369,122 @@ fun ScannerScreen(
                 .padding(horizontal = 12.dp)
                 .clip(RoundedCornerShape(24.dp))
                 .background(DeepInkSurface)
+                .pointerInput(hasCameraPermission, cameraUnavailable) {
+                    if (!hasCameraPermission || cameraUnavailable) return@pointerInput
+                    detectTapGestures { tapOffset ->
+                        val pv = previewViewRef.get() ?: return@detectTapGestures
+                        val cam = boundCamera ?: return@detectTapGestures
+                        focusIndicatorCenter = tapOffset
+                        val point = pv.meteringPointFactory.createPoint(tapOffset.x, tapOffset.y)
+                        val action = FocusMeteringAction.Builder(
+                            point,
+                            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                        )
+                            .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                            .build()
+                        runCatching { cam.cameraControl.startFocusAndMetering(action) }
+                    }
+                }
         ) {
             if (hasCameraPermission && !cameraUnavailable) {
+                DisposableEffect(Unit) {
+                    isViewfinderDisposedRef.set(false)
+                    onDispose {
+                        isViewfinderDisposedRef.set(true)
+                        runCatching { activeAnalyzerRef.getAndSet(null)?.clearAnalyzer() }
+                        runCatching { activeProviderRef.getAndSet(null)?.unbindAll() }
+                        boundCamera = null
+                    }
+                }
                 AndroidView(
                     factory = { ctx ->
-                        val previewView = PreviewView(ctx)
+                        isViewfinderDisposedRef.set(false)
+                        val previewView = PreviewView(ctx).apply {
+                            scaleType = PreviewView.ScaleType.FILL_CENTER
+                        }
+                        previewViewRef.set(previewView)
+                        val mainExecutor = ContextCompat.getMainExecutor(ctx)
                         val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                         cameraProviderFuture.addListener({
                             runCatching {
+                                if (isViewfinderDisposedRef.get()) return@addListener
                                 val cameraProvider = cameraProviderFuture.get()
-                                val preview = Preview.Builder().build().also {
-                                    it.surfaceProvider = previewView.surfaceProvider
-                                }
+                                activeProviderRef.set(cameraProvider)
+                                val preview = Preview.Builder()
+                                    .setResolutionSelector(previewResolutionSelector)
+                                    .build()
+                                    .also {
+                                        it.surfaceProvider = previewView.surfaceProvider
+                                    }
+                                val analysisResolutionSelector = ResolutionSelector.Builder()
+                                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                                    .setResolutionStrategy(
+                                        ResolutionStrategy(
+                                            Size(960, 720),
+                                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                        )
+                                    )
+                                    .build()
                                 val analyzer = ImageAnalysis.Builder()
                                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                    .setResolutionSelector(analysisResolutionSelector)
                                     .build()
+                                activeAnalyzerRef.set(analyzer)
+
                                 var lastAnalyzeMs = 0L
                                 analyzer.setAnalyzer(analysisExecutor) { proxy ->
-                                    val now = System.currentTimeMillis()
-                                    if (prefs.autoEdgeDetection && now - lastAnalyzeMs > 280L) {
-                                        lastAnalyzeMs = now
-                                        val bmp = imageProxyToBitmap(proxy)
-                                        if (bmp != null) {
-                                            val quad = ImageProcessingEngine.detectDocumentCorners(bmp)
-                                            bmp.recycle()
-                                            liveQuad = quad
-                                            if (autoCaptureEnabled && quad.confidence >= 0.72f) {
-                                                stableEdgeFrames++
-                                                if (stableEdgeFrames >= 4) {
-                                                    stableEdgeFrames = 0
-                                                    ContextCompat.getMainExecutor(ctx).execute {
-                                                        captureNow()
-                                                    }
+                                    try {
+                                        if (isViewfinderDisposedRef.get() || !autoEdgeEnabledRef.get()) {
+                                            return@setAnalyzer
+                                        }
+                                        val nowMs = System.currentTimeMillis()
+                                        if (nowMs - lastAnalyzeMs < 150L) {
+                                            return@setAnalyzer
+                                        }
+                                        lastAnalyzeMs = nowMs
+
+                                        val yPlane = proxy.planes.firstOrNull() ?: return@setAnalyzer
+                                        val sampleFrame = ImageProcessingEngine.extractOrientedLumaFrame(
+                                            yBuffer = yPlane.buffer,
+                                            rowStride = yPlane.rowStride,
+                                            pixelStride = yPlane.pixelStride,
+                                            srcWidth = proxy.width,
+                                            srcHeight = proxy.height,
+                                            rotationDegrees = proxy.imageInfo.rotationDegrees
+                                        ) ?: return@setAnalyzer
+
+                                        val rawQuad = ImageProcessingEngine.detectDocumentCornersFromLuma(
+                                            luma = sampleFrame.data,
+                                            width = sampleFrame.width,
+                                            height = sampleFrame.height
+                                        )
+                                        val nextState = synchronized(stabilizerLock) {
+                                            stabilizer.update(
+                                                rawDetection = rawQuad,
+                                                nowMs = nowMs,
+                                                autoCaptureEnabled = autoCaptureEnabledRef.get(),
+                                                isCaptureInFlight = captureInFlightAtomic.get(),
+                                                sharpnessScore = sampleFrame.sharpnessScore
+                                            )
+                                        }
+                                        val orientedSize = IntSize(
+                                            sampleFrame.orientedSourceWidth,
+                                            sampleFrame.orientedSourceHeight
+                                        )
+                                        mainExecutor.execute {
+                                            if (!isViewfinderDisposedRef.get() && autoEdgeEnabledRef.get()) {
+                                                if (analysisFrameSize != orientedSize) {
+                                                    analysisFrameSize = orientedSize
                                                 }
-                                            } else {
-                                                stableEdgeFrames = 0
+                                                stabilizedState = nextState
+                                                if (nextState.shouldTriggerAutoCapture) {
+                                                    captureNowAction()
+                                                }
                                             }
                                         }
+                                    } finally {
+                                        proxy.close()
                                     }
-                                    proxy.close()
                                 }
 
                                 cameraProvider.unbindAll()
@@ -362,7 +503,7 @@ fun ScannerScreen(
                             }.onFailure {
                                 cameraUnavailable = true
                             }
-                        }, ContextCompat.getMainExecutor(ctx))
+                        }, mainExecutor)
                         previewView
                     },
                     modifier = Modifier.fillMaxSize()
@@ -425,15 +566,32 @@ fun ScannerScreen(
                 )
             }
 
-            // Live Automatic Edge Detection Polygon Overlay
-            if (prefs.autoEdgeDetection) {
+            // Live Automatic Edge Detection Polygon Overlay (mapped to PreviewView FILL_CENTER transform)
+            if (prefs.autoEdgeDetection && stabilizedState.hasValidLock) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    val tl = Offset(liveQuad.topLeft.x * size.width, liveQuad.topLeft.y * size.height)
-                    val tr = Offset(liveQuad.topRight.x * size.width, liveQuad.topRight.y * size.height)
-                    val br = Offset(liveQuad.bottomRight.x * size.width, liveQuad.bottomRight.y * size.height)
-                    val bl = Offset(liveQuad.bottomLeft.x * size.width, liveQuad.bottomLeft.y * size.height)
+                    val transform = PreviewCoordinateMapper.computeTransform(
+                        analysisWidth = analysisFrameSize.width.toFloat(),
+                        analysisHeight = analysisFrameSize.height.toFloat(),
+                        viewWidth = size.width,
+                        viewHeight = size.height,
+                        scaleMode = PreviewScaleMode.FILL_CENTER
+                    )
+                    val corners = transform.quadToPreviewPoints(stabilizedState.displayQuad)
+                    val tl = corners[0]
+                    val tr = corners[1]
+                    val br = corners[2]
+                    val bl = corners[3]
 
-                    val quadColor = if (liveQuad.confidence >= 0.6f) SteelOffWhite else SteelMuted.copy(alpha = 0.85f)
+                    val quadColor = when (stabilizedState.trackingStatus) {
+                        TrackingStatus.LOCKED_STABLE -> SteelOffWhite
+                        TrackingStatus.TRACKING -> if (stabilizedState.displayQuad.confidence >= 0.6f) {
+                            SteelOffWhite
+                        } else {
+                            SteelMuted.copy(alpha = 0.9f)
+                        }
+                        TrackingStatus.HOLDING -> SteelMuted.copy(alpha = 0.65f)
+                        TrackingStatus.SEARCHING -> SteelMuted.copy(alpha = 0.5f)
+                    }
                     val path = Path().apply {
                         moveTo(tl.x, tl.y)
                         lineTo(tr.x, tr.y)
@@ -441,12 +599,34 @@ fun ScannerScreen(
                         lineTo(bl.x, bl.y)
                         close()
                     }
-                    drawPath(path = path, color = quadColor.copy(alpha = 0.10f))
-                    drawPath(path = path, color = quadColor, style = Stroke(width = 4f))
+                    val fillAlpha = if (stabilizedState.isStableForCapture) 0.14f else 0.08f
+                    drawPath(path = path, color = quadColor.copy(alpha = fillAlpha))
+                    drawPath(
+                        path = path,
+                        color = quadColor,
+                        style = Stroke(width = if (stabilizedState.isStableForCapture) 5f else 4f)
+                    )
 
-                    listOf(tl, tr, br, bl).forEach { corner ->
-                        drawCircle(color = quadColor, radius = 11f, center = corner)
+                    corners.forEach { corner ->
+                        drawCircle(color = quadColor, radius = 10f, center = corner)
                     }
+                }
+            }
+
+            // Tap-to-focus visual ring
+            focusIndicatorCenter?.let { focusPt ->
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawCircle(
+                        color = WarmSandAmber.copy(alpha = 0.85f),
+                        radius = 30.dp.toPx(),
+                        center = focusPt,
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.75f),
+                        radius = 3.5.dp.toPx(),
+                        center = focusPt
+                    )
                 }
             }
 
@@ -461,13 +641,20 @@ fun ScannerScreen(
             ) {
                 val edgeStatus = when {
                     !prefs.autoEdgeDetection -> "Edge Detection Paused"
-                    liveQuad.confidence >= 0.72f -> "Document Edges Locked • Ready"
+                    isCaptureInFlight -> "Capturing Page…"
+                    stabilizedState.trackingStatus == TrackingStatus.LOCKED_STABLE -> "Document Edges Locked • Ready"
+                    stabilizedState.trackingStatus == TrackingStatus.TRACKING -> "Tracking Document • Hold Steady"
+                    stabilizedState.trackingStatus == TrackingStatus.HOLDING -> "Stabilizing Boundary…"
                     else -> "Align document inside frame"
                 }
                 Text(
                     text = edgeStatus,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (liveQuad.confidence >= 0.72f) SteelOffWhite else SteelBorder
+                    color = if (stabilizedState.trackingStatus == TrackingStatus.LOCKED_STABLE) {
+                        SteelOffWhite
+                    } else {
+                        SteelBorder
+                    }
                 )
             }
 
@@ -541,8 +728,8 @@ fun ScannerScreen(
                     .border(4.dp, SteelOffWhite, CircleShape)
                     .padding(6.dp)
                     .clip(CircleShape)
-                    .background(if (hasCameraPermission && !cameraUnavailable) Color.White else Color.White.copy(alpha = 0.4f))
-                    .clickable(enabled = hasCameraPermission && !cameraUnavailable) { captureNow() }
+                    .background(if (hasCameraPermission && !cameraUnavailable && !isCaptureInFlight) Color.White else Color.White.copy(alpha = 0.4f))
+                    .clickable(enabled = hasCameraPermission && !cameraUnavailable && !isCaptureInFlight) { captureNow() }
                     .testTag("scanner_shutter_button"),
                 contentAlignment = Alignment.Center
             ) {
@@ -876,38 +1063,5 @@ private fun BatchReviewStudio(
                 }
             }
         }
-    }
-}
-
-private fun imageProxyToBitmap(imageProxy: ImageProxy): Bitmap? {
-    return try {
-        val yBuffer = imageProxy.planes[0].buffer
-        val uBuffer = imageProxy.planes[1].buffer
-        val vBuffer = imageProxy.planes[2].buffer
-
-        val ySize = yBuffer.remaining()
-        val uSize = uBuffer.remaining()
-        val vSize = vBuffer.remaining()
-
-        val nv21 = ByteArray(ySize + uSize + vSize)
-        yBuffer.get(nv21, 0, ySize)
-        vBuffer.get(nv21, ySize, vSize)
-        uBuffer.get(nv21, ySize + vSize, uSize)
-
-        val yuvImage = YuvImage(nv21, ImageFormat.NV21, imageProxy.width, imageProxy.height, null)
-        val out = ByteArrayOutputStream()
-        yuvImage.compressToJpeg(Rect(0, 0, imageProxy.width, imageProxy.height), 55, out)
-        val bytes = out.toByteArray()
-        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-        val rot = imageProxy.imageInfo.rotationDegrees.toFloat()
-        if (rot == 0f) {
-            decoded
-        } else {
-            ImageProcessingEngine.rotateBitmap(decoded, rot).also { rotated ->
-                if (rotated != decoded) decoded.recycle()
-            }
-        }
-    } catch (_: Exception) {
-        null
     }
 }
